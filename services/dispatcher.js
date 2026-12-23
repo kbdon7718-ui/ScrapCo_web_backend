@@ -248,8 +248,11 @@ async function fetchVendors(supabase) {
     return [];
   }
 
-  const list = Array.isArray(data) ? data : [];
-  console.log(`[DISPATCH] vendor_backends_query ok count=${list.length}`);
+  // Vendors who switched themselves to "Offline" in the vendor app are skipped.
+  // A missing/null flag counts as available so older rows keep working.
+  const all = Array.isArray(data) ? data : [];
+  const list = all.filter((v) => v?.is_available !== false);
+  console.log(`[DISPATCH] vendor_backends_query ok count=${list.length} offline_skipped=${all.length - list.length}`);
   return list;
 }
 

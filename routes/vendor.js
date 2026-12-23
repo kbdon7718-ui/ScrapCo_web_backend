@@ -175,6 +175,39 @@ router.post('/location', async (req, res) => {
   }
 });
 
+// POST /api/vendor/availability
+// Vendor backend reports whether the vendor wants new pickup offers.
+// Body: { vendor_id, available: boolean }. Protected by HMAC signature.
+router.post('/availability', async (req, res) => {
+  const sig = verifyVendorSignature(req);
+  if (!sig.ok) return res.status(401).json({ success: false, error: sig.error });
+
+  const body = req.body || {};
+  const vendorRaw = body.vendor_id || body.vendorId || body.assignedVendorRef;
+  const vendorId = vendorRaw != null ? String(vendorRaw).trim() : '';
+  if (!vendorId) return res.status(400).json({ success: false, error: 'vendor_id is required' });
+  if (typeof body.available !== 'boolean') {
+    return res.status(400).json({ success: false, error: 'available must be true or false' });
+  }
+
+  try {
+    const supabase = createServiceClient();
+    const { data, error } = await supabase
+      .from('vendor_backends')
+      .update({ is_available: body.available, updated_at: new Date().toISOString() })
+      .eq('vendor_id', vendorId)
+      .select('vendor_id,is_available')
+      .maybeSingle();
+
+    if (error) return res.status(400).json({ success: false, error: error.message || 'Could not update availability' });
+    // Not registered yet (no location sent so far): nothing to update, not an error.
+    return res.json({ success: true, vendor_id: vendorId, is_available: data ? data.is_available : body.available, registered: Boolean(data) });
+  } catch (e) {
+    console.error('Vendor availability failed', e);
+    return res.status(500).json({ success: false, error: 'Vendor availability failed' });
+  }
+});
+
 // POST /api/vendor/reject
 // Vendor backend calls this to reject an offered pickup.
 router.post('/reject', async (req, res) => {
