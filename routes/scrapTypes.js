@@ -24,10 +24,20 @@ router.get('/', async (req, res) => {
       return res.json({ success: true, source: 'fallback', count: FALLBACK_TYPES.length, types: FALLBACK_TYPES });
     }
 
-    const { data: types, error: typesErr } = await supabase
+    // Catalog columns (category/unit/sort_order/is_active) come from migration
+    // 007; fall back to the basic columns on databases without it.
+    let { data: types, error: typesErr } = await supabase
       .from('scrap_types')
-      .select('id,name,description,created_at')
+      .select('id,name,description,created_at,category,unit,sort_order,is_active')
+      .order('sort_order', { ascending: true })
       .order('name', { ascending: true });
+    if (typesErr && /column/i.test(typesErr.message || '')) {
+      ({ data: types, error: typesErr } = await supabase
+        .from('scrap_types')
+        .select('id,name,description,created_at')
+        .order('name', { ascending: true }));
+    }
+    types = (types || []).filter((t) => t.is_active !== false);
 
     if (typesErr) {
       console.warn('scrap_types query failed; returning defaults:', typesErr.message);
@@ -46,6 +56,9 @@ router.get('/', async (req, res) => {
         id: t.id,
         name: t.name,
         description: t.description,
+        category: t.category || 'recyclables',
+        unit: t.unit === 'unit' ? 'unit' : 'kg',
+        rate: null,
         ratePerKg: null,
       }));
 
@@ -71,12 +84,19 @@ router.get('/', async (req, res) => {
       if (nextDate >= prevDate) latestRateByType.set(r.scrap_type_id, r);
     }
 
-    const out = (types || []).map((t) => ({
-      id: t.id,
-      name: t.name,
-      description: t.description,
-      ratePerKg: latestRateByType.get(t.id)?.rate_per_kg ?? null,
-    }));
+    // ratePerKg is kept for older clients; for unit === 'unit' it is the price per item.
+    const out = (types || []).map((t) => {
+      const rate = latestRateByType.get(t.id)?.rate_per_kg;
+      return {
+        id: t.id,
+        name: t.name,
+        description: t.description,
+        category: t.category || 'recyclables',
+        unit: t.unit === 'unit' ? 'unit' : 'kg',
+        rate: rate != null ? Number(rate) : null,
+        ratePerKg: rate != null ? Number(rate) : null,
+      };
+    });
 
     if (!out.length) {
       return res.json({ success: true, source: 'fallback', count: FALLBACK_TYPES.length, types: FALLBACK_TYPES });

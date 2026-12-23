@@ -94,7 +94,7 @@ async function fetchVendorInfoByRef(vendorRef) {
 
 const PICKUP_SELECT =
   'id,status,address,latitude,longitude,time_slot,assigned_vendor_ref,assignment_expires_at,cancelled_at,completed_at,created_at,' +
-  'pickup_items(id,estimated_quantity,scrap_type_id,scrap_types(name))';
+  'pickup_items(id,estimated_quantity,scrap_type_id,scrap_types(*))';
 
 // Customer-facing shape for one pickup (status tracking + partner details).
 async function toCustomerPickup(data) {
@@ -143,6 +143,7 @@ async function toCustomerPickup(data) {
       id: it.id,
       scrapTypeId: it.scrap_type_id,
       scrapTypeName: it.scrap_types?.name || null,
+      unit: it.scrap_types?.unit === 'unit' ? 'unit' : 'kg',
       estimatedQuantity: it.estimated_quantity,
     })),
   };

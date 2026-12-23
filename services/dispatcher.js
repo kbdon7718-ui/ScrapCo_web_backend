@@ -87,23 +87,33 @@ async function fetchOfferDetails(supabase, pickup) {
   try {
     const { data } = await supabase
       .from('pickups')
-      .select('id,customer_id,address,time_slot,pickup_items(estimated_quantity,scrap_type_id,scrap_types(name))')
+      .select('id,customer_id,address,time_slot,pickup_items(estimated_quantity,scrap_type_id,scrap_types(*))')
       .eq('id', pickup.id)
       .maybeSingle();
 
     const items = Array.isArray(data?.pickup_items) ? data.pickup_items : [];
     if (items.length) {
+      const isUnit = (it) => it?.scrap_types?.unit === 'unit';
+      // Per-item scrap (AC, laptop, bike...) is shown as a count, never added to the kg total.
+      const label = (it) => {
+        const name = it?.scrap_types?.name;
+        if (!name) return null;
+        const n = Number(it?.estimated_quantity);
+        return isUnit(it) && Number.isFinite(n) && n > 0 ? `${name} × ${n}` : name;
+      };
       details.pickup_items = items.map((it) => ({
         scrap_type_id: it?.scrap_type_id || null,
-        scrap_type_name: it?.scrap_types?.name || null,
-        estimated_quantity: it?.estimated_quantity ?? null,
+        scrap_type_name: label(it),
+        estimated_quantity: isUnit(it) ? null : it?.estimated_quantity ?? null,
+        unit: isUnit(it) ? 'unit' : 'kg',
+        count: isUnit(it) ? it?.estimated_quantity ?? null : null,
       }));
-      const names = [...new Set(items.map((it) => it?.scrap_types?.name).filter(Boolean))];
+      const names = [...new Set(items.map(label).filter(Boolean))];
       if (names.length) {
         details.scrap_type = names.join(', ');
         details.scrap_types = names;
       }
-      const qtys = items.map((it) => Number(it?.estimated_quantity)).filter((n) => Number.isFinite(n));
+      const qtys = items.filter((it) => !isUnit(it)).map((it) => Number(it?.estimated_quantity)).filter((n) => Number.isFinite(n));
       if (qtys.length) {
         const total = qtys.reduce((a, b) => a + b, 0);
         details.estimated_quantity = total;
