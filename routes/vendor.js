@@ -34,6 +34,20 @@ router.post('/accept', async (req, res) => {
       return res.status(409).json({ success: false, error: 'Pickup not found, not assigned to this vendor, or already assigned' });
     }
 
+    // Remember the partner's display details for the customer's tracking page.
+    const vendorName = String(body.vendor_name || body.vendorName || '').trim();
+    const vendorPhone = String(body.vendor_phone || body.vendorPhone || '').trim();
+    if (vendorName || vendorPhone) {
+      try {
+        await createServiceClient()
+          .from('vendor_backends')
+          .update({ ...(vendorName ? { vendor_name: vendorName } : {}), ...(vendorPhone ? { vendor_phone: vendorPhone } : {}) })
+          .eq('vendor_id', vendorRef);
+      } catch (e) {
+        console.warn('vendor display details update failed', e?.message || e);
+      }
+    }
+
     return res.json({ success: true, pickup: result });
   } catch (e) {
     console.error('Vendor accept failed', e);

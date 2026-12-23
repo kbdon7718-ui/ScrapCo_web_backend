@@ -62,6 +62,8 @@ async function fetchVendorInfoByRef(vendorRef) {
     } else if (data) {
       return {
         ref: data.vendor_id || ref,
+        name: data.vendor_name || null,
+        phone: data.vendor_phone || null,
         latitude: data.latitude != null ? Number(data.latitude) : null,
         longitude: data.longitude != null ? Number(data.longitude) : null,
         updatedAt: data.updated_at || null,
@@ -90,6 +92,71 @@ async function fetchVendorInfoByRef(vendorRef) {
   }
 }
 
+const PICKUP_SELECT =
+  'id,status,address,latitude,longitude,time_slot,assigned_vendor_ref,assignment_expires_at,cancelled_at,completed_at,created_at,' +
+  'pickup_items(id,estimated_quantity,scrap_type_id,scrap_types(name))';
+
+// Customer-facing shape for one pickup (status tracking + partner details).
+async function toCustomerPickup(data) {
+  const assignedVendorRef = data.assigned_vendor_ref || null;
+  const status = String(data.status || '').toUpperCase();
+  // Partner details are only shared once the partner has accepted.
+  const showsPartner = status === 'ASSIGNED' || status === 'ON_THE_WAY' || status === 'COMPLETED';
+  const vendor = showsPartner && assignedVendorRef ? await fetchVendorInfoByRef(assignedVendorRef) : null;
+
+  let etaMinutes = null;
+  try {
+    const vLat = vendor?.latitude;
+    const vLng = vendor?.longitude;
+    const pLat = data.latitude;
+    const pLng = data.longitude;
+    if (
+      (status === 'ASSIGNED' || status === 'ON_THE_WAY') &&
+      Number.isFinite(Number(vLat)) &&
+      Number.isFinite(Number(vLng)) &&
+      Number.isFinite(Number(pLat)) &&
+      Number.isFinite(Number(pLng))
+    ) {
+      // Simple ETA heuristic: assume ~20 km/h average in-city.
+      const distKm = haversineDistanceKm(Number(vLat), Number(vLng), Number(pLat), Number(pLng));
+      const minutes = (distKm / 20) * 60;
+      etaMinutes = Math.round(Math.max(5, Math.min(180, minutes)));
+    }
+  } catch {
+    etaMinutes = null;
+  }
+
+  return {
+    id: data.id,
+    status: data.status,
+    address: data.address,
+    latitude: data.latitude,
+    longitude: data.longitude,
+    timeSlot: data.time_slot,
+    assignmentExpiresAt: data.assignment_expires_at,
+    cancelledAt: data.cancelled_at,
+    completedAt: data.completed_at,
+    createdAt: data.created_at,
+    vendor: vendor ? { name: vendor.name || null, phone: vendor.phone || null } : null,
+    etaMinutes,
+    items: (data.pickup_items || []).map((it) => ({
+      id: it.id,
+      scrapTypeId: it.scrap_type_id,
+      scrapTypeName: it.scrap_types?.name || null,
+      estimatedQuantity: it.estimated_quantity,
+    })),
+  };
+}
+
+// Indian mobile numbers: 10 digits starting 6-9, optional +91 / 0 prefix.
+function normalizeIndianPhone(raw) {
+  const digits = String(raw || '').replace(/\D/g, '');
+  const local = digits.length === 12 && digits.startsWith('91') ? digits.slice(2)
+    : digits.length === 11 && digits.startsWith('0') ? digits.slice(1)
+    : digits;
+  return /^[6-9]\d{9}$/.test(local) ? `+91${local}` : null;
+}
+
 /**
  * Helper: Validate the incoming request body.
  * We return an error message string if invalid, or null if valid.
@@ -114,8 +181,40 @@ function validatePickupBody(body) {
   if (body.latitude != null && typeof body.latitude !== 'number') return 'latitude must be a number.';
   if (body.longitude != null && typeof body.longitude !== 'number') return 'longitude must be a number.';
 
+  if (body.contactPhone != null && body.contactPhone !== '' && !normalizeIndianPhone(body.contactPhone)) {
+    return 'Enter a valid 10-digit mobile number.';
+  }
+  if (body.contactName != null && String(body.contactName).trim().length > 80) {
+    return 'Name is too long.';
+  }
+
   return null;
 }
+
+/**
+ * GET /api/pickups
+ * The signed-in customer's pickups, newest first (status tracking list).
+ */
+router.get('/', async (req, res) => {
+  try {
+    const jwt = getBearerToken(req);
+    if (!jwt) return res.status(401).json({ success: false, error: 'Missing Authorization Bearer token' });
+
+    const supabase = createAnonClientWithJwt(jwt);
+    const { data, error } = await supabase
+      .from('pickups')
+      .select(PICKUP_SELECT)
+      .order('created_at', { ascending: false })
+      .limit(30);
+
+    if (error) return res.status(400).json({ success: false, error: error.message });
+    const pickups = await Promise.all((data || []).map((row) => toCustomerPickup(row)));
+    return res.json({ success: true, pickups });
+  } catch (err) {
+    console.error('Error listing pickups:', err);
+    return res.status(500).json({ success: false, error: 'Could not load your pickups' });
+  }
+});
 
 /**
  * POST /api/pickups
@@ -143,6 +242,23 @@ router.post('/', async (req, res) => {
       supabase = createAnonClientWithJwt(jwt);
     } catch (e) {
       return res.status(500).json({ success: false, error: e?.message || 'Supabase is not configured on server' });
+    }
+
+    // Save the contact details on the customer's own profile (RLS: update own
+    // row). The pickup partner sees this name and calls this number.
+    const contactName = req.body.contactName != null ? String(req.body.contactName).trim() : '';
+    const contactPhone = normalizeIndianPhone(req.body.contactPhone);
+    if (contactName || contactPhone) {
+      const { data: userData } = await supabase.auth.getUser(jwt);
+      const userId = userData?.user?.id;
+      if (userId) {
+        const patch = {
+          ...(contactName ? { full_name: contactName } : {}),
+          ...(contactPhone ? { phone: contactPhone } : {}),
+        };
+        const { error: profileError } = await supabase.from('profiles').update(patch).eq('id', userId);
+        if (profileError) console.warn('profile contact update failed', profileError.message || profileError);
+      }
     }
 
     // Recommended: use RPC so Postgres sets customer_id = auth.uid() and inserts items transactionally.
@@ -206,67 +322,12 @@ router.get('/:id', async (req, res) => {
     const id = String(req.params.id || '').trim();
     if (!id) return res.status(400).json({ success: false, error: 'id is required' });
 
-    const { data, error } = await supabase
-      .from('pickups')
-      .select(
-        'id,status,address,latitude,longitude,time_slot,assigned_vendor_ref,assignment_expires_at,cancelled_at,completed_at,created_at,' +
-          'pickup_items(id,estimated_quantity,scrap_type_id,scrap_types(name))'
-      )
-      .eq('id', id)
-      .maybeSingle();
+    const { data, error } = await supabase.from('pickups').select(PICKUP_SELECT).eq('id', id).maybeSingle();
 
     if (error) return res.status(400).json({ success: false, error: error.message });
     if (!data) return res.status(404).json({ success: false, error: 'pickup not found' });
 
-    const assignedVendorRef = data.assigned_vendor_ref || null;
-    const vendor = assignedVendorRef ? await fetchVendorInfoByRef(assignedVendorRef) : null;
-
-    let etaMinutes = null;
-    try {
-      const vLat = vendor?.latitude;
-      const vLng = vendor?.longitude;
-      const pLat = data.latitude;
-      const pLng = data.longitude;
-      if (
-        Number.isFinite(Number(vLat)) &&
-        Number.isFinite(Number(vLng)) &&
-        Number.isFinite(Number(pLat)) &&
-        Number.isFinite(Number(pLng))
-      ) {
-        // Simple ETA heuristic: assume ~20 km/h average in-city.
-        const distKm = haversineDistanceKm(Number(vLat), Number(vLng), Number(pLat), Number(pLng));
-        const minutes = (distKm / 20) * 60;
-        const bounded = Math.max(5, Math.min(180, minutes));
-        etaMinutes = Math.round(bounded);
-      }
-    } catch {
-      etaMinutes = null;
-    }
-
-    return res.json({
-      success: true,
-      pickup: {
-        id: data.id,
-        status: data.status,
-        address: data.address,
-        latitude: data.latitude,
-        longitude: data.longitude,
-        timeSlot: data.time_slot,
-        assignedVendorRef,
-        assignmentExpiresAt: data.assignment_expires_at,
-        cancelledAt: data.cancelled_at,
-        completedAt: data.completed_at,
-        createdAt: data.created_at,
-        vendor: vendor ? { ref: vendor.ref, name: vendor.name, phone: vendor.phone, updatedAt: vendor.updatedAt } : null,
-        etaMinutes,
-        items: (data.pickup_items || []).map((it) => ({
-          id: it.id,
-          scrapTypeId: it.scrap_type_id,
-          scrapTypeName: it.scrap_types?.name || null,
-          estimatedQuantity: it.estimated_quantity,
-        })),
-      },
-    });
+    return res.json({ success: true, pickup: await toCustomerPickup(data) });
   } catch (err) {
     console.error('Error fetching pickup:', err);
     return res.status(500).json({ success: false, error: 'Could not fetch pickup' });
@@ -380,6 +441,13 @@ router.post('/:id/cancel', async (req, res) => {
       } else {
         return res.status(400).json({ success: false, error: msg || 'Could not cancel pickup' });
       }
+    }
+
+    // Confirm it really changed: an older cancel_pickup only handled REQUESTED
+    // and silently did nothing for pickups already being dispatched.
+    const { data: after } = await anon.from('pickups').select('status').eq('id', id).maybeSingle();
+    if (String(after?.status || '').toUpperCase() !== 'CANCELLED') {
+      return res.status(409).json({ success: false, error: 'This pickup could not be cancelled. Please contact support.' });
     }
 
     // Stop any in-memory timers/state for this pickup.
