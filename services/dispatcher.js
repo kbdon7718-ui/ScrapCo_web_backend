@@ -79,6 +79,81 @@ async function fetchScrapSummary(supabase, pickupId) {
   }
 }
 
+// Structured offer details for the vendor app: readable scrap types, estimated
+// weight, customer display name/e-mail and address. Best effort: any failure
+// returns an empty object so the offer is still sent.
+async function fetchOfferDetails(supabase, pickup) {
+  const details = {};
+  try {
+    const { data } = await supabase
+      .from('pickups')
+      .select('id,customer_id,address,time_slot,pickup_items(estimated_quantity,scrap_type_id,scrap_types(name))')
+      .eq('id', pickup.id)
+      .maybeSingle();
+
+    const items = Array.isArray(data?.pickup_items) ? data.pickup_items : [];
+    if (items.length) {
+      details.pickup_items = items.map((it) => ({
+        scrap_type_id: it?.scrap_type_id || null,
+        scrap_type_name: it?.scrap_types?.name || null,
+        estimated_quantity: it?.estimated_quantity ?? null,
+      }));
+      const names = [...new Set(items.map((it) => it?.scrap_types?.name).filter(Boolean))];
+      if (names.length) {
+        details.scrap_type = names.join(', ');
+        details.scrap_types = names;
+      }
+      const qtys = items.map((it) => Number(it?.estimated_quantity)).filter((n) => Number.isFinite(n));
+      if (qtys.length) {
+        const total = qtys.reduce((a, b) => a + b, 0);
+        details.estimated_quantity = total;
+        details.estimated_weight = total;
+      }
+    }
+
+    const address = data?.address || pickup.address;
+    if (address) details.address = String(address);
+    if (data?.time_slot || pickup.time_slot) details.time_slot = data?.time_slot || pickup.time_slot;
+
+    const customerId = data?.customer_id || pickup.customer_id;
+    if (customerId) {
+      const { data: profile } = await supabase
+        .from('profiles')
+        .select('full_name,email,phone')
+        .eq('id', customerId)
+        .maybeSingle();
+      let email = profile?.email || null;
+      if (!email) {
+        try {
+          const { data: authUser } = await supabase.auth.admin.getUserById(customerId);
+          email = authUser?.user?.email || null;
+        } catch {
+          // ignore
+        }
+      }
+      if (profile?.full_name) details.customer_name = String(profile.full_name);
+      if (email) details.customer_email = String(email);
+      if (profile?.phone) details.customer_phone = String(profile.phone);
+    }
+  } catch (e) {
+    console.warn('[DISPATCH] offer_details_failed', e?.message || e);
+  }
+  return details;
+}
+
+// Vendor backends on free hosting sleep when idle and need ~15-30s to wake up.
+// Allow for that and retry once on a network error / timeout before giving up.
+const OFFER_TIMEOUT_MS = Number(process.env.VENDOR_OFFER_TIMEOUT_MS) || 30000;
+
+async function postOfferWithRetry(url, options) {
+  try {
+    return await fetch(url, { ...options, timeout: OFFER_TIMEOUT_MS });
+  } catch (first) {
+    console.warn(`[DISPATCH] http_retry url=${url} error=${first?.message || String(first)}`);
+    return fetch(url, { ...options, timeout: OFFER_TIMEOUT_MS });
+  }
+}
+
 function validateOfferUrl(url) {
   if (!url) return { ok: false, reason: 'missing' };
   let parsed;
@@ -206,8 +281,10 @@ async function sendOfferToVendor(supabase, vendor, pickup) {
   const longitude = Number(pickup.longitude ?? pickup.lon ?? pickup.lng ?? null);
 
   const scrapSummary = await fetchScrapSummary(supabase, pickup.id);
+  const details = await fetchOfferDetails(supabase, pickup);
 
   const body = {
+    ...details,
     // Vendor backend SSE system expects these exact fields
     vendor_id: vendorId,
     request_id: requestId,
@@ -217,6 +294,9 @@ async function sendOfferToVendor(supabase, vendor, pickup) {
 
     latitude: Number.isFinite(latitude) ? latitude : null,
     longitude: Number.isFinite(longitude) ? longitude : null,
+
+    // The vendor has 2 minutes from receipt to accept or reject.
+    ttl_seconds: 120,
 
     ...(scrapSummary ? { scrap_summary: scrapSummary } : {}),
   };
@@ -233,12 +313,12 @@ async function sendOfferToVendor(supabase, vendor, pickup) {
   }
 
   const payload = JSON.stringify(body);
-  console.log(`[DISPATCH] http_request_sent pickupId=${pickup.id} vendor_id=${vendorId} method=POST timeoutMs=10000 bytes=${Buffer.byteLength(payload)} url=${url}`);
+  console.log(`[DISPATCH] http_request_sent pickupId=${pickup.id} vendor_id=${vendorId} method=POST timeoutMs=${OFFER_TIMEOUT_MS} bytes=${Buffer.byteLength(payload)} url=${url}`);
 
   const started = Date.now();
   let resp;
   try {
-    resp = await fetch(url, { method: 'POST', headers, body: payload, timeout: 10000 });
+    resp = await postOfferWithRetry(url, { method: 'POST', headers, body: payload });
   } catch (e) {
     const elapsedMs = Date.now() - started;
     console.warn(
@@ -436,6 +516,15 @@ async function tryOfferNext(pickupId) {
       // send offer
       const pickup = await fetchPickup(supabase, pickupId);
       await sendOfferToVendor(supabase, vendor, pickup);
+
+      // Start the 2-minute decision window from delivery, not from before a
+      // possibly slow (cold-start) HTTP call.
+      await supabase
+        .from('pickups')
+        .update({ assignment_expires_at: plusMinutesIso(2) })
+        .eq('id', pickupId)
+        .eq('status', statusFindingVendor())
+        .eq('assigned_vendor_ref', vendorId);
 
       // set timer to handle timeout
       if (state.timer) clearTimeout(state.timer);
@@ -638,5 +727,5 @@ module.exports = {
   tryOfferNext,
   startDispatcherSweeper,
   // exported for tests/debugging
-  _internal: { dispatchState },
+  _internal: { dispatchState, fetchOfferDetails },
 };
