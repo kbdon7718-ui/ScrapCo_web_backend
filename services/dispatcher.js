@@ -410,14 +410,29 @@ async function dispatchPickup(pickupId, options = {}) {
   const px = Number(pickup.latitude) || Number(pickup.lat) || null;
   const py = Number(pickup.longitude) || Number(pickup.lon) || Number(pickup.lng) || null;
 
+  // Vendors whose app reported in recently are online right now. Offer to them
+  // first so a closed app (which can't answer) never holds the request for its
+  // full 2-minute window ahead of someone who can accept it immediately.
+  const activeWindowMs = Number(process.env.VENDOR_ACTIVE_WINDOW_MS) || 5 * 60 * 1000;
+  const nowMs = Date.now();
   const ranked = vendors
     .map((v) => {
       const vx = Number(v.last_latitude || v.latitude || v.lat || 0);
       const vy = Number(v.last_longitude || v.longitude || v.lon || v.lng || 0);
       const dist = px != null && py != null ? haversineDistanceKm(px, py, vx, vy) : Number.MAX_SAFE_INTEGER;
-      return { vendor: v, distanceKm: dist };
+      const seenAt = v.updated_at ? new Date(v.updated_at).getTime() : 0;
+      const active = Number.isFinite(seenAt) && nowMs - seenAt <= activeWindowMs;
+      return { vendor: v, distanceKm: dist, active, seenAt };
     })
-    .sort((a, b) => a.distanceKm - b.distanceKm);
+    .sort((a, b) => {
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm;
+      // Same distance (e.g. pickup without GPS): most recently seen first.
+      return b.seenAt - a.seenAt;
+    });
+  console.log(
+    `[DISPATCH] vendors_activity pickupId=${pickupId} active=${ranked.filter((r) => r.active).length} inactive=${ranked.filter((r) => !r.active).length}`
+  );
 
   const candidates = ranked
     .map((r) => r.vendor)
