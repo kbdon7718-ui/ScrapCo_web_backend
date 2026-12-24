@@ -451,14 +451,8 @@ router.post('/:id/cancel', async (req, res) => {
       return res.status(409).json({ success: false, error: 'This pickup could not be cancelled. Please contact support.' });
     }
 
-    // Stop any in-memory timers/state for this pickup.
-    try {
-      const state = dispatcher?._internal?.dispatchState?.get(id);
-      if (state?.timer) clearTimeout(state.timer);
-      dispatcher?._internal?.dispatchState?.delete(id);
-    } catch {
-      // ignore
-    }
+    // Take the request off every vendor's screen.
+    dispatcher.cancelDispatch(id).catch((e) => console.warn('[DISPATCH] cancel_withdraw_error', e?.message || e));
 
     return res.json({ success: true, pickupId: id, status: 'CANCELLED' });
   } catch (e) {

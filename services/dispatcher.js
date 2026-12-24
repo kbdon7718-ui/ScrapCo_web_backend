@@ -1,8 +1,41 @@
-const fetch = require('node-fetch');
 const { createServiceClient } = require('../supabase/client');
 
-// In-memory dispatch state (timers, candidate lists)
-const dispatchState = new Map();
+/*
+ * Radius broadcast dispatch
+ * -------------------------
+ * A pickup is offered to every available vendor inside a search ring at the
+ * same time. Rings grow 2 -> 5 -> 20 -> 50 -> 100 -> 200 -> 500 -> 1000 km.
+ *
+ *  - The first vendor to accept gets the pickup; the offer is withdrawn from
+ *    everyone else in that ring.
+ *  - When every vendor in the ring has rejected, or the ring's window (2 min)
+ *    runs out, the next ring is tried. Vendors already offered are not asked
+ *    again for the same pickup.
+ *  - A ring with no new vendors is skipped immediately (no waiting).
+ *  - A pickup without GPS cannot be ranked by distance, so it is offered to all
+ *    available vendors in a single round.
+ *
+ * All state is stored in `pickup_offers` and `pickups.dispatch_wave`, so a
+ * server restart resumes cleanly (the sweeper advances expired rings).
+ */
+
+const DEFAULT_RADII_KM = [2, 5, 20, 50, 100, 200, 500, 1000];
+
+function parseRadii(raw) {
+  if (!raw) return DEFAULT_RADII_KM;
+  const list = String(raw)
+    .split(',')
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0)
+    .sort((a, b) => a - b);
+  return list.length ? list : DEFAULT_RADII_KM;
+}
+
+const RADII_KM = parseRadii(process.env.DISPATCH_RADII_KM);
+const WAVE_WINDOW_MS = Number(process.env.DISPATCH_WAVE_MS) || 2 * 60 * 1000;
+// Small allowance for clock differences between servers when a vendor accepts
+// right at the end of the window.
+const ACCEPT_GRACE_MS = 5000;
 
 let sweeperTimer = null;
 
@@ -48,6 +81,21 @@ function offerUrlOf(v) {
   } catch {
     // Fall back to raw (validation will likely reject it if malformed)
     return typeof trimmed === 'string' ? trimmed : raw;
+  }
+}
+
+// Vendor backend endpoint that removes an offer from a vendor's screen.
+function withdrawUrlOf(v) {
+  const offerUrl = offerUrlOf(v);
+  if (!offerUrl) return null;
+  try {
+    const u = new URL(offerUrl);
+    u.pathname = '/api/vendor/offer/withdraw';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return null;
   }
 }
 
@@ -155,12 +203,17 @@ async function fetchOfferDetails(supabase, pickup) {
 // Allow for that and retry once on a network error / timeout before giving up.
 const OFFER_TIMEOUT_MS = Number(process.env.VENDOR_OFFER_TIMEOUT_MS) || 30000;
 
+function fetchWithTimeout(url, options, timeoutMs) {
+  const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined;
+  return fetch(url, { ...options, ...(signal ? { signal } : {}) });
+}
+
 async function postOfferWithRetry(url, options) {
   try {
-    return await fetch(url, { ...options, timeout: OFFER_TIMEOUT_MS });
+    return await fetchWithTimeout(url, options, OFFER_TIMEOUT_MS);
   } catch (first) {
     console.warn(`[DISPATCH] http_retry url=${url} error=${first?.message || String(first)}`);
-    return fetch(url, { ...options, timeout: OFFER_TIMEOUT_MS });
+    return fetchWithTimeout(url, options, OFFER_TIMEOUT_MS);
   }
 }
 
@@ -183,33 +236,18 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-function plusMinutesIso(minutes) {
-  return new Date(Date.now() + minutes * 60 * 1000).toISOString();
-}
-
-async function fetchRejectedVendorRefs(supabase, pickupId) {
-  // Optional persistence: if the table doesn't exist yet, treat as none.
-  try {
-    const { data, error } = await supabase
-      .from('pickup_vendor_rejections')
-      .select('vendor_ref')
-      .eq('pickup_id', pickupId)
-      .limit(500);
-
-    if (error) {
-      if (/relation .*pickup_vendor_rejections.* does not exist/i.test(error.message || '')) return new Set();
-      console.warn('[DISPATCH] rejected_vendor_query_failed', error.message || error);
-      return new Set();
-    }
-
-    return new Set((data || []).map((r) => String(r.vendor_ref)));
-  } catch (e) {
-    return new Set();
+function vendorHeaders() {
+  const headers = { 'content-type': 'application/json' };
+  const vendorApiToken = process.env.VENDOR_API_TOKEN;
+  // Guard against accidentally shipping placeholder tokens.
+  if (vendorApiToken && String(vendorApiToken).trim() && String(vendorApiToken).trim() !== 'change_me') {
+    headers['authorization'] = `Bearer ${String(vendorApiToken).trim()}`;
   }
+  return headers;
 }
 
 async function recordVendorRejection(supabase, pickupId, vendorRef) {
-  // Best-effort persistence: if the table doesn't exist yet, do not fail the request.
+  // History only (best effort): if the table doesn't exist yet, do not fail the request.
   try {
     const { error } = await supabase
       .from('pickup_vendor_rejections')
@@ -235,6 +273,22 @@ function haversineDistanceKm(lat1, lon1, lat2, lon2) {
   return R * c;
 }
 
+function coordsOf(lat, lng) {
+  const la = Number(lat);
+  const lo = Number(lng);
+  if (lat == null || lng == null || !Number.isFinite(la) || !Number.isFinite(lo)) return null;
+  if (la === 0 && lo === 0) return null;
+  return { lat: la, lng: lo };
+}
+
+function pickupCoords(p) {
+  return coordsOf(p?.latitude ?? p?.lat, p?.longitude ?? p?.lon ?? p?.lng);
+}
+
+function vendorCoords(v) {
+  return coordsOf(v?.last_latitude ?? v?.latitude ?? v?.lat, v?.last_longitude ?? v?.longitude ?? v?.lon ?? v?.lng);
+}
+
 async function fetchPickup(supabase, pickupId) {
   const { data, error } = await supabase.from('pickups').select('*').eq('id', pickupId).maybeSingle();
   if (error) throw error;
@@ -242,451 +296,462 @@ async function fetchPickup(supabase, pickupId) {
 }
 
 async function fetchVendors(supabase) {
-  // Expected vendor_backends table (customer DB):
-  // vendor_id/vendor_ref, latitude/last_latitude, longitude/last_longitude, offer_url, updated_at
-  console.log('[DISPATCH] vendor_backends_query start');
-
-  let data;
-  let error;
-
-  // NOTE: Availability filtering intentionally removed.
-  // We dispatch to any registered vendor backend row; offline vendors will naturally timeout.
-  ({ data, error } = await supabase.from('vendor_backends').select('*').limit(500));
-
+  const { data, error } = await supabase.from('vendor_backends').select('*').limit(1000);
   if (error) {
     console.warn('[DISPATCH] vendor_backends_query failed:', error.message || error);
     return [];
   }
-
   // Vendors who switched themselves to "Offline" in the vendor app are skipped.
   // A missing/null flag counts as available so older rows keep working.
   const all = Array.isArray(data) ? data : [];
-  const list = all.filter((v) => v?.is_available !== false);
-  console.log(`[DISPATCH] vendor_backends_query ok count=${list.length} offline_skipped=${all.length - list.length}`);
-  return list;
+  return all.filter((v) => v?.is_available !== false);
 }
 
-async function sendOfferToVendor(supabase, vendor, pickup) {
+async function fetchVendorsByRef(supabase, refs) {
+  if (!refs.length) return [];
+  const { data } = await supabase.from('vendor_backends').select('*').in('vendor_id', refs);
+  return Array.isArray(data) ? data : [];
+}
+
+// Serialise dispatch work per pickup inside this process (accept, reject and
+// the sweeper can fire at the same moment). The database guards below make
+// state changes safe across processes as well.
+const locks = new Map();
+function withLock(key, fn) {
+  const prev = locks.get(key) || Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  const tail = run.catch(() => {});
+  locks.set(key, tail);
+  tail.then(() => {
+    if (locks.get(key) === tail) locks.delete(key);
+  });
+  return run;
+}
+
+async function sendOfferToVendor(vendor, pickup, prepared, ttlSeconds) {
   const url = offerUrlOf(vendor);
   const vendorId = vendorIdOf(vendor);
 
   const urlCheck = validateOfferUrl(url);
   if (!urlCheck.ok) {
-  // Allow localhost during local development
-  if (process.env.NODE_ENV !== 'production' && String(url).includes('localhost')) {
-    console.warn(
-      `[DISPATCH] offer_url_localhost_allowed pickupId=${pickup.id} vendor_id=${vendorId} offer_url=${String(url)}`
-    );
-  } else {
-    console.warn(
-      `[DISPATCH] offer_url_invalid pickupId=${pickup.id} vendor_id=${vendorId} offer_url=${String(url)} reason=${urlCheck.reason}`
-    );
-    throw new Error(`Invalid offer_url for vendor ${vendorId}: ${urlCheck.reason}`);
+    // Allow localhost during local development
+    if (!(process.env.NODE_ENV !== 'production' && String(url).includes('localhost'))) {
+      throw new Error(`Invalid offer_url for vendor ${vendorId}: ${urlCheck.reason}`);
+    }
   }
-}
-
-
-  console.log(`[DISPATCH] offer_url_used pickupId=${pickup.id} vendor_id=${vendorId} offer_url=${url}`);
 
   const requestId = String(pickup.id);
-
-  const latitude = Number(pickup.latitude ?? pickup.lat ?? null);
-  const longitude = Number(pickup.longitude ?? pickup.lon ?? pickup.lng ?? null);
-
-  const scrapSummary = await fetchScrapSummary(supabase, pickup.id);
-  const details = await fetchOfferDetails(supabase, pickup);
-
+  const coords = pickupCoords(pickup);
   const body = {
-    ...details,
+    ...prepared.details,
     // Vendor backend SSE system expects these exact fields
     vendor_id: vendorId,
     request_id: requestId,
     // Back-compat / convenience: some vendor clients expect pickupId
     pickupId: requestId,
     pickup_id: requestId,
-
-    latitude: Number.isFinite(latitude) ? latitude : null,
-    longitude: Number.isFinite(longitude) ? longitude : null,
-
-    // The vendor has 2 minutes from receipt to accept or reject.
-    ttl_seconds: 120,
-
-    ...(scrapSummary ? { scrap_summary: scrapSummary } : {}),
+    latitude: coords ? coords.lat : null,
+    longitude: coords ? coords.lng : null,
+    ttl_seconds: ttlSeconds,
+    ...(prepared.scrapSummary ? { scrap_summary: prepared.scrapSummary } : {}),
   };
 
-  console.log(
-    `[DISPATCH] offer_payload pickupId=${pickup.id} vendor_id=${vendorId} request_id=${requestId} lat=${body.latitude} lon=${body.longitude} scrap=${scrapSummary ? 'yes' : 'no'}`
-  );
-
-  const headers = { 'content-type': 'application/json' };
-  const vendorApiToken = process.env.VENDOR_API_TOKEN;
-  // Guard against accidentally shipping placeholder tokens.
-  if (vendorApiToken && String(vendorApiToken).trim() && String(vendorApiToken).trim() !== 'change_me') {
-    headers['authorization'] = `Bearer ${String(vendorApiToken).trim()}`;
-  }
-
-  const payload = JSON.stringify(body);
-  console.log(`[DISPATCH] http_request_sent pickupId=${pickup.id} vendor_id=${vendorId} method=POST timeoutMs=${OFFER_TIMEOUT_MS} bytes=${Buffer.byteLength(payload)} url=${url}`);
-
   const started = Date.now();
-  let resp;
-  try {
-    resp = await postOfferWithRetry(url, { method: 'POST', headers, body: payload });
-  } catch (e) {
-    const elapsedMs = Date.now() - started;
-    console.warn(
-      `[DISPATCH] http_error pickupId=${pickup.id} vendor_id=${vendorId} elapsedMs=${elapsedMs} error=${e?.message || String(e)}`
-    );
-    throw e;
-  }
-
+  const resp = await postOfferWithRetry(url, { method: 'POST', headers: vendorHeaders(), body: JSON.stringify(body) });
   const elapsedMs = Date.now() - started;
-  console.log(`[DISPATCH] http_response pickupId=${pickup.id} vendor_id=${vendorId} status=${resp.status} ok=${resp.ok} elapsedMs=${elapsedMs}`);
-
   if (!resp.ok) {
     const txt = await resp.text().catch(() => '');
-    const snippet = String(txt || '').slice(0, 800);
-    console.warn(`[DISPATCH] http_failure pickupId=${pickup.id} vendor_id=${vendorId} status=${resp.status} body=${snippet}`);
-    throw new Error(`Vendor responded ${resp.status}: ${snippet}`);
+    throw new Error(`Vendor responded ${resp.status}: ${String(txt || '').slice(0, 300)}`);
   }
-
-  console.log(`[DISPATCH] offer_sent pickupId=${pickup.id} vendor_id=${vendorId} offer_url=${url}`);
+  console.log(`[DISPATCH] offer_sent pickupId=${pickup.id} vendor_id=${vendorId} elapsedMs=${elapsedMs}`);
   return true;
 }
 
-async function dispatchPickup(pickupId, options = {}) {
-  const supabase = createServiceClient();
-
-  console.log(`[DISPATCH] dispatch_start pickupId=${pickupId}`);
-
-  // Load pickup
-  const pickup = await fetchPickup(supabase, pickupId);
-  if (!pickup) {
-    console.warn(`[DISPATCH] pickup_not_found pickupId=${pickupId}`);
-    return;
-  }
-
-  // Do not attempt dispatch for terminal statuses
-  if (isTerminalStatus(pickup.status)) {
-    console.log(`[DISPATCH] dispatch_ignored_terminal pickupId=${pickupId} status=${pickup.status}`);
-    return;
-  }
-
-  // If an active (unexpired) offer is already out, avoid restarting dispatch.
-  if (
-    pickup.status === statusFindingVendor() &&
-    pickup.assigned_vendor_ref &&
-    pickup.assignment_expires_at &&
-    new Date(pickup.assignment_expires_at) > new Date()
-  ) {
-    console.log(
-      `[DISPATCH] dispatch_ignored_active_offer pickupId=${pickupId} vendor_ref=${pickup.assigned_vendor_ref} expiresAt=${pickup.assignment_expires_at}`
+// Remove an offer from vendors' screens (best effort, never blocks dispatch).
+async function withdrawFromVendors(supabase, pickupId, vendorRefs) {
+  const refs = [...new Set((vendorRefs || []).map(String))].filter(Boolean);
+  if (!refs.length) return;
+  try {
+    const vendors = await fetchVendorsByRef(supabase, refs);
+    await Promise.allSettled(
+      vendors.map(async (v) => {
+        const url = withdrawUrlOf(v);
+        if (!url) return;
+        const resp = await fetchWithTimeout(
+          url,
+          { method: 'POST', headers: vendorHeaders(), body: JSON.stringify({ vendor_id: vendorIdOf(v), request_id: String(pickupId) }) },
+          15000
+        );
+        if (!resp.ok) console.warn(`[DISPATCH] withdraw_failed pickupId=${pickupId} vendor_id=${vendorIdOf(v)} status=${resp.status}`);
+      })
     );
-    return;
+    console.log(`[DISPATCH] offers_withdrawn pickupId=${pickupId} count=${refs.length}`);
+  } catch (e) {
+    console.warn('[DISPATCH] withdraw_error', e?.message || e);
   }
-
-  // Set status to FINDING_VENDOR (but never clobber terminal states)
-  await supabase
-    .from('pickups')
-    .update({ status: statusFindingVendor() })
-    .eq('id', pickupId)
-    .in('status', ['REQUESTED', statusNoVendorAvailable(), statusFindingVendor()]);
-  console.log(`[DISPATCH] status_change pickupId=${pickupId} status=${statusFindingVendor()}`);
-
-  const vendors = await fetchVendors(supabase);
-  if (!vendors || vendors.length === 0) {
-    console.log(`[DISPATCH] no_vendors_available pickupId=${pickupId}`);
-    await supabase.from('pickups').update({ status: statusNoVendorAvailable() }).eq('id', pickupId);
-    return;
-  }
-
-  console.log(`[DISPATCH] vendors_loaded pickupId=${pickupId} count=${vendors.length}`);
-
-  const skipRefs = new Set((options.skipVendorRefs || []).map((x) => String(x)));
-  const persistedRejected = await fetchRejectedVendorRefs(supabase, pickupId);
-  for (const ref of persistedRejected) skipRefs.add(String(ref));
-
-  // Compute distances
-  const px = Number(pickup.latitude) || Number(pickup.lat) || null;
-  const py = Number(pickup.longitude) || Number(pickup.lon) || Number(pickup.lng) || null;
-
-  // Vendors whose app reported in recently are online right now. Offer to them
-  // first so a closed app (which can't answer) never holds the request for its
-  // full 2-minute window ahead of someone who can accept it immediately.
-  const activeWindowMs = Number(process.env.VENDOR_ACTIVE_WINDOW_MS) || 5 * 60 * 1000;
-  const nowMs = Date.now();
-  const ranked = vendors
-    .map((v) => {
-      const vx = Number(v.last_latitude || v.latitude || v.lat || 0);
-      const vy = Number(v.last_longitude || v.longitude || v.lon || v.lng || 0);
-      const dist = px != null && py != null ? haversineDistanceKm(px, py, vx, vy) : Number.MAX_SAFE_INTEGER;
-      const seenAt = v.updated_at ? new Date(v.updated_at).getTime() : 0;
-      const active = Number.isFinite(seenAt) && nowMs - seenAt <= activeWindowMs;
-      return { vendor: v, distanceKm: dist, active, seenAt };
-    })
-    .sort((a, b) => {
-      if (a.active !== b.active) return a.active ? -1 : 1;
-      if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm;
-      // Same distance (e.g. pickup without GPS): most recently seen first.
-      return b.seenAt - a.seenAt;
-    });
-  console.log(
-    `[DISPATCH] vendors_activity pickupId=${pickupId} active=${ranked.filter((r) => r.active).length} inactive=${ranked.filter((r) => !r.active).length}`
-  );
-
-  const candidates = ranked
-    .map((r) => r.vendor)
-    .filter((v) => {
-      const ref = vendorIdOf(v);
-      if (!ref) return true;
-      return !skipRefs.has(String(ref));
-    });
-
-  console.log(
-    `[DISPATCH] candidates_ranked pickupId=${pickupId} count=${candidates.length} top=${candidates
-      .slice(0, 3)
-      .map((v) => `${vendorIdOf(v)}@${offerUrlOf(v) || 'no_url'}`)
-      .join(',')}`
-  );
-
-  // Save dispatch state
-  if (dispatchState.has(pickupId)) {
-    // clear previous timers
-    const prev = dispatchState.get(pickupId);
-    if (prev.timer) clearTimeout(prev.timer);
-  }
-
-  const state = { pickupId, candidates, index: 0, timer: null, rejectedVendorRefs: new Set() };
-  dispatchState.set(pickupId, state);
-
-  // try first candidate
-  await tryOfferNext(pickupId);
 }
 
-async function tryOfferNext(pickupId) {
-  const supabase = createServiceClient();
-  const state = dispatchState.get(pickupId);
-  if (!state) return;
+// Close the current ring (if any) and open the next ring that has vendors.
+// `expectedWave` is the ring the caller believes is current (null = none yet);
+// if another worker already moved on, this call does nothing.
+async function startNextWave(supabase, pickupId, expectedWave) {
+  const pickup = await fetchPickup(supabase, pickupId);
+  if (!pickup || pickup.status !== statusFindingVendor()) return;
 
-  async function clearExpiredOfferIfAny() {
-    const now = nowIso();
-    await supabase
-      .from('pickups')
-      .update({ assigned_vendor_ref: null, assignment_expires_at: null })
-      .eq('id', pickupId)
-      .eq('status', statusFindingVendor())
-      .not('assignment_expires_at', 'is', null)
-      .lt('assignment_expires_at', now);
+  const currentWave = pickup.dispatch_wave == null ? null : Number(pickup.dispatch_wave);
+  if (currentWave !== expectedWave) {
+    console.log(`[DISPATCH] wave_skip_stale pickupId=${pickupId} expected=${expectedWave} current=${currentWave}`);
+    return;
   }
 
-  while (state.index < state.candidates.length) {
-    const vendor = state.candidates[state.index];
-    const vendorId = vendorIdOf(vendor);
-    if (state.rejectedVendorRefs && state.rejectedVendorRefs.has(String(vendorId))) {
-      console.log(`[DISPATCH] vendor_skipped_rejected pickupId=${pickupId} vendor_id=${vendorId}`);
-      state.index += 1;
+  // Close the ring that is ending: whoever did not answer is timed out.
+  if (currentWave != null) {
+    const { data: expired } = await supabase
+      .from('pickup_offers')
+      .update({ status: 'expired', responded_at: nowIso() })
+      .eq('pickup_id', pickupId)
+      .eq('status', 'offered')
+      .select('vendor_ref');
+    const expiredRefs = (expired || []).map((r) => r.vendor_ref);
+    if (expiredRefs.length) withdrawFromVendors(supabase, pickupId, expiredRefs);
+  }
+
+  const { data: previous } = await supabase.from('pickup_offers').select('vendor_ref').eq('pickup_id', pickupId);
+  const alreadyOffered = new Set((previous || []).map((r) => String(r.vendor_ref)));
+  const vendors = (await fetchVendors(supabase)).filter((v) => !alreadyOffered.has(vendorIdOf(v)));
+
+  const origin = pickupCoords(pickup);
+  const withDistance = vendors.map((v) => {
+    const vc = vendorCoords(v);
+    const distanceKm = origin && vc ? haversineDistanceKm(origin.lat, origin.lng, vc.lat, vc.lng) : null;
+    return { vendor: v, distanceKm };
+  });
+
+  // Rings to try from here. Without pickup GPS there is one round for everyone.
+  const rings = origin
+    ? RADII_KM.map((radiusKm, index) => ({ index, radiusKm })).filter((r) => r.index > (currentWave ?? -1))
+    : currentWave == null
+      ? [{ index: 0, radiusKm: null }]
+      : [];
+
+  let claimedWave = currentWave;
+  let prepared = null;
+  const tried = new Set();
+
+  for (const ring of rings) {
+    const candidates = withDistance.filter(
+      (c) =>
+        !tried.has(vendorIdOf(c.vendor)) &&
+        (ring.radiusKm == null || (c.distanceKm != null && c.distanceKm <= ring.radiusKm))
+    );
+    if (!candidates.length) {
+      console.log(`[DISPATCH] ring_empty pickupId=${pickupId} radiusKm=${ring.radiusKm}`);
       continue;
     }
-    const offerUrl = offerUrlOf(vendor);
+
+    // Claim the ring atomically: only succeeds if nobody else advanced meanwhile.
+    const expiresAt = new Date(Date.now() + WAVE_WINDOW_MS).toISOString();
+    let claim = supabase
+      .from('pickups')
+      .update({
+        dispatch_wave: ring.index,
+        dispatch_radius_km: ring.radiusKm,
+        assigned_vendor_ref: null,
+        assignment_expires_at: expiresAt,
+      })
+      .eq('id', pickupId)
+      .eq('status', statusFindingVendor());
+    claim = claimedWave == null ? claim.is('dispatch_wave', null) : claim.eq('dispatch_wave', claimedWave);
+    const { data: claimed, error: claimErr } = await claim.select('id').maybeSingle();
+    if (claimErr) throw claimErr;
+    if (!claimed) {
+      console.log(`[DISPATCH] wave_claim_lost pickupId=${pickupId} ring=${ring.radiusKm}`);
+      return;
+    }
+    claimedWave = ring.index;
+
+    const rows = candidates.map((c) => ({
+      pickup_id: pickupId,
+      vendor_ref: vendorIdOf(c.vendor),
+      wave: ring.index,
+      radius_km: ring.radiusKm,
+      distance_km: c.distanceKm == null ? null : Math.round(c.distanceKm * 100) / 100,
+      status: 'offered',
+      offered_at: nowIso(),
+      expires_at: expiresAt,
+      responded_at: null,
+    }));
+    const { error: insErr } = await supabase.from('pickup_offers').upsert(rows, { onConflict: 'pickup_id,vendor_ref' });
+    if (insErr) throw insErr;
+    for (const c of candidates) tried.add(vendorIdOf(c.vendor));
+
     console.log(
-      `[DISPATCH] vendor_selected pickupId=${pickupId} index=${state.index + 1}/${state.candidates.length} vendor_id=${vendorId} offer_url=${offerUrl || ''}`
+      `[DISPATCH] wave_open pickupId=${pickupId} ring=${ring.radiusKm == null ? 'all' : ring.radiusKm + 'km'} vendors=${candidates.length} expiresAt=${expiresAt}`
     );
-    try {
-      // Ensure we never overwrite an active (unexpired) offer.
-      await clearExpiredOfferIfAny();
 
-      // set assigned vendor ref and assignment_expires_at
-      const expiresAt = plusMinutesIso(2);
-      const { data: offered, error: offerErr } = await supabase
-        .from('pickups')
-        .update({
-          assigned_vendor_ref: vendorId,
-          assignment_expires_at: expiresAt,
-          status: statusFindingVendor(),
-        })
-        .eq('id', pickupId)
-        .eq('status', statusFindingVendor())
-        .is('assigned_vendor_ref', null)
-        .select('id,status,assigned_vendor_ref,assignment_expires_at')
-        .maybeSingle();
+    if (!prepared) {
+      const [scrapSummary, details] = await Promise.all([
+        fetchScrapSummary(supabase, pickupId),
+        fetchOfferDetails(supabase, pickup),
+      ]);
+      prepared = { scrapSummary, details };
+    }
 
-      if (offerErr) throw offerErr;
-      if (!offered) {
-        const currentPickup = await fetchPickup(supabase, pickupId);
-        if (!currentPickup) return;
-        if (isTerminalStatus(currentPickup.status)) {
-          console.log(`[DISPATCH] offer_aborted_terminal pickupId=${pickupId} status=${currentPickup.status}`);
-          if (state.timer) clearTimeout(state.timer);
-          dispatchState.delete(pickupId);
-          return;
-        }
-
-        // Another worker/timer may already have an active offer out.
-        if (
-          currentPickup.status === statusFindingVendor() &&
-          currentPickup.assigned_vendor_ref &&
-          currentPickup.assignment_expires_at &&
-          new Date(currentPickup.assignment_expires_at) > new Date()
-        ) {
-          console.log(
-            `[DISPATCH] offer_skipped_active_offer pickupId=${pickupId} vendor_ref=${currentPickup.assigned_vendor_ref} expiresAt=${currentPickup.assignment_expires_at}`
-          );
-          return;
-        }
-
-        // Otherwise, advance and keep trying.
-        state.index += 1;
-        continue;
+    const ttlSeconds = Math.round(WAVE_WINDOW_MS / 1000);
+    const results = await Promise.allSettled(candidates.map((c) => sendOfferToVendor(c.vendor, pickup, prepared, ttlSeconds)));
+    const failedRefs = [];
+    results.forEach((r, i) => {
+      if (r.status === 'rejected') {
+        const ref = vendorIdOf(candidates[i].vendor);
+        failedRefs.push(ref);
+        console.warn(`[DISPATCH] offer_failed pickupId=${pickupId} vendor_id=${ref} error=${r.reason?.message || r.reason}`);
       }
+    });
+    if (failedRefs.length) {
+      await supabase
+        .from('pickup_offers')
+        .update({ status: 'failed', responded_at: nowIso() })
+        .eq('pickup_id', pickupId)
+        .eq('status', 'offered')
+        .in('vendor_ref', failedRefs);
+    }
 
-      console.log(`[DISPATCH] offer_prepared pickupId=${pickupId} vendor_id=${vendorId} expiresAt=${expiresAt}`);
-
-      // send offer
-      const pickup = await fetchPickup(supabase, pickupId);
-      await sendOfferToVendor(supabase, vendor, pickup);
-
-      // Start the 2-minute decision window from delivery, not from before a
-      // possibly slow (cold-start) HTTP call.
+    const delivered = candidates.length - failedRefs.length;
+    if (delivered > 0) {
+      // Start the decision window from delivery, not from before a possibly
+      // slow (cold-start) HTTP call.
+      const deliveredExpiry = new Date(Date.now() + WAVE_WINDOW_MS).toISOString();
       await supabase
         .from('pickups')
-        .update({ assignment_expires_at: plusMinutesIso(2) })
+        .update({ assignment_expires_at: deliveredExpiry })
         .eq('id', pickupId)
         .eq('status', statusFindingVendor())
-        .eq('assigned_vendor_ref', vendorId);
-
-      // set timer to handle timeout
-      if (state.timer) clearTimeout(state.timer);
-      state.timer = setTimeout(() => {
-        handleOfferTimeout(pickupId, vendor);
-      }, 2 * 60 * 1000 + 1000);
-
-      // store updated state
-      dispatchState.set(pickupId, state);
+        .eq('dispatch_wave', ring.index);
+      await supabase
+        .from('pickup_offers')
+        .update({ expires_at: deliveredExpiry })
+        .eq('pickup_id', pickupId)
+        .eq('status', 'offered')
+        .eq('wave', ring.index);
+      console.log(`[DISPATCH] wave_live pickupId=${pickupId} ring=${ring.radiusKm == null ? 'all' : ring.radiusKm + 'km'} delivered=${delivered}`);
       return;
-    } catch (err) {
-      console.warn(
-        `[DISPATCH] offer_failed pickupId=${pickupId} vendor_id=${vendorId} error=${err?.message || String(err)}`
-      );
-      // move to next
-      state.index += 1;
-      continue;
     }
+    // Nobody in this ring could be reached: move on straight away.
   }
 
-  // Exhausted candidates
+  // Every ring tried.
   await supabase
     .from('pickups')
     .update({ status: statusNoVendorAvailable(), assigned_vendor_ref: null, assignment_expires_at: null })
-    .eq('id', pickupId);
-  dispatchState.delete(pickupId);
+    .eq('id', pickupId)
+    .eq('status', statusFindingVendor());
+  console.log(`[DISPATCH] no_vendor_available pickupId=${pickupId}`);
 }
 
-async function handleOfferTimeout(pickupId, vendor) {
-  const supabase = createServiceClient();
-  try {
-    const { data: pickup } = await supabase.from('pickups').select('*').eq('id', pickupId).maybeSingle();
-    if (!pickup) return;
+/**
+ * Start (or restart) dispatch for a pickup from the smallest ring.
+ * Used after booking and when the customer taps "Find a partner again".
+ */
+async function dispatchPickup(pickupId) {
+  return withLock(String(pickupId), async () => {
+    const supabase = createServiceClient();
+    console.log(`[DISPATCH] dispatch_start pickupId=${pickupId}`);
 
-    // If pickup already assigned, do nothing
-    if (pickup.status === statusAssigned() || pickup.status === statusOnTheWay()) {
-      dispatchState.delete(pickupId);
+    const pickup = await fetchPickup(supabase, pickupId);
+    if (!pickup) {
+      console.warn(`[DISPATCH] pickup_not_found pickupId=${pickupId}`);
+      return;
+    }
+    if (isTerminalStatus(pickup.status)) {
+      console.log(`[DISPATCH] dispatch_ignored_terminal pickupId=${pickupId} status=${pickup.status}`);
       return;
     }
 
-    // If pickup is cancelled/completed, stop dispatching
-    if (pickup.status === statusCancelled() || pickup.status === statusCompleted()) {
-      dispatchState.delete(pickupId);
-      return;
-    }
+    // Fresh search: forget earlier rounds so every vendor can be asked again.
+    const { data: open } = await supabase
+      .from('pickup_offers')
+      .select('vendor_ref')
+      .eq('pickup_id', pickupId)
+      .eq('status', 'offered');
+    const openRefs = (open || []).map((r) => r.vendor_ref);
+    await supabase.from('pickup_offers').delete().eq('pickup_id', pickupId);
+    if (openRefs.length) withdrawFromVendors(supabase, pickupId, openRefs);
 
-    // If assignment_expires_at is in the future, don't expire yet
-    if (pickup.assignment_expires_at && new Date(pickup.assignment_expires_at) > new Date()) return;
-
-    // Clear the expired offer only if it still matches the vendor we offered.
-    const offeredVendorRef = vendorIdOf(vendor);
-    const now = nowIso();
-    await supabase
+    const { data: reset, error } = await supabase
       .from('pickups')
-      .update({ assigned_vendor_ref: null, assignment_expires_at: null })
+      .update({
+        status: statusFindingVendor(),
+        dispatch_wave: null,
+        dispatch_radius_km: null,
+        assigned_vendor_ref: null,
+        assignment_expires_at: null,
+      })
       .eq('id', pickupId)
-      .eq('status', statusFindingVendor())
-      .eq('assigned_vendor_ref', offeredVendorRef)
-      .not('assignment_expires_at', 'is', null)
-      .lt('assignment_expires_at', now);
+      .in('status', ['REQUESTED', statusNoVendorAvailable(), statusFindingVendor()])
+      .select('id')
+      .maybeSingle();
+    if (error) throw error;
+    if (!reset) return;
 
-    // Mark vendor as timed out (no history), move to next
-    const state = dispatchState.get(pickupId);
-    if (state) {
-      state.index += 1;
-      await tryOfferNext(pickupId);
-      return;
-    }
+    await startNextWave(supabase, pickupId, null);
+  });
+}
 
-    // If server restarted and we lost in-memory state, restart dispatch while skipping
-    // the vendor that was last offered.
-    if (pickup.assigned_vendor_ref) {
-      await dispatchPickup(pickupId, { skipVendorRefs: [pickup.assigned_vendor_ref] });
-    } else {
-      await dispatchPickup(pickupId);
-    }
-  } catch (e) {
-    console.error('handleOfferTimeout failed', e);
-  }
+/** Move to the next ring if `expectedWave` is still the current one. */
+function advanceWave(pickupId, expectedWave) {
+  return withLock(String(pickupId), () => startNextWave(createServiceClient(), pickupId, expectedWave));
 }
 
 async function confirmVendorAcceptance(pickupId, assignedVendorRef) {
-  const supabase = createServiceClient();
+  const vendorRef = String(assignedVendorRef || '').trim();
+  if (!pickupId || !vendorRef) return null;
 
-  // Strict expiry enforcement: accept only if the offer has not expired.
-  const now = nowIso();
+  return withLock(String(pickupId), async () => {
+    const supabase = createServiceClient();
+    const pickup = await fetchPickup(supabase, pickupId);
+    if (!pickup || pickup.status !== statusFindingVendor()) return null;
 
-  // Atomic assignment: succeed only if this vendor is currently offered and unexpired.
-  const { data, error } = await supabase
-    .from('pickups')
-    .update({ status: statusAssigned(), assigned_vendor_ref: assignedVendorRef, assignment_expires_at: null })
-    .eq('id', pickupId)
-    .eq('assigned_vendor_ref', assignedVendorRef)
-    .eq('status', statusFindingVendor())
-    .gte('assignment_expires_at', now)
-    .select('id,status,assigned_vendor_ref')
-    .maybeSingle();
+    const { data: offer } = await supabase
+      .from('pickup_offers')
+      .select('status,expires_at')
+      .eq('pickup_id', pickupId)
+      .eq('vendor_ref', vendorRef)
+      .maybeSingle();
 
-  if (error) throw error;
-  if (!data) {
-    // Late accept / mismatched vendor / cancelled / already assigned.
-    return null;
-  }
+    const now = Date.now();
+    const offerOpen =
+      offer && offer.status === 'offered' && (!offer.expires_at || new Date(offer.expires_at).getTime() + ACCEPT_GRACE_MS >= now);
+    // Offers sent one-by-one before this version was deployed.
+    const legacyOpen =
+      !offer &&
+      String(pickup.assigned_vendor_ref || '') === vendorRef &&
+      pickup.assignment_expires_at &&
+      new Date(pickup.assignment_expires_at).getTime() + ACCEPT_GRACE_MS >= now;
+    if (!offerOpen && !legacyOpen) return null;
 
-  // Clear timer
-  const state = dispatchState.get(pickupId);
-  if (state && state.timer) clearTimeout(state.timer);
-  dispatchState.delete(pickupId);
+    // First accept wins: the status check makes this atomic.
+    const { data, error } = await supabase
+      .from('pickups')
+      .update({ status: statusAssigned(), assigned_vendor_ref: vendorRef, assignment_expires_at: null })
+      .eq('id', pickupId)
+      .eq('status', statusFindingVendor())
+      .select('id,status,assigned_vendor_ref')
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) return null;
 
-  return data;
+    await supabase
+      .from('pickup_offers')
+      .update({ status: 'accepted', responded_at: nowIso() })
+      .eq('pickup_id', pickupId)
+      .eq('vendor_ref', vendorRef);
+
+    const { data: others } = await supabase
+      .from('pickup_offers')
+      .update({ status: 'withdrawn', responded_at: nowIso() })
+      .eq('pickup_id', pickupId)
+      .eq('status', 'offered')
+      .select('vendor_ref');
+    withdrawFromVendors(supabase, pickupId, (others || []).map((r) => r.vendor_ref));
+
+    console.log(`[DISPATCH] accepted pickupId=${pickupId} vendor_id=${vendorRef} withdrawn=${(others || []).length}`);
+    return data;
+  });
+}
+
+async function handleVendorRejection(pickupId, assignedVendorRef) {
+  const vendorRef = String(assignedVendorRef || '').trim();
+  if (!pickupId || !vendorRef) return null;
+
+  return withLock(String(pickupId), async () => {
+    const supabase = createServiceClient();
+    await recordVendorRejection(supabase, pickupId, vendorRef);
+
+    const pickup = await fetchPickup(supabase, pickupId);
+    if (!pickup || pickup.status !== statusFindingVendor()) return null;
+    const currentWave = pickup.dispatch_wave == null ? null : Number(pickup.dispatch_wave);
+
+    const { data: rejected } = await supabase
+      .from('pickup_offers')
+      .update({ status: 'rejected', responded_at: nowIso() })
+      .eq('pickup_id', pickupId)
+      .eq('vendor_ref', vendorRef)
+      .eq('status', 'offered')
+      .select('wave')
+      .maybeSingle();
+
+    if (!rejected) {
+      // Offer sent one-by-one before this version was deployed.
+      if (currentWave == null && String(pickup.assigned_vendor_ref || '') === vendorRef) {
+        await supabase.from('pickup_offers').upsert(
+          [{ pickup_id: pickupId, vendor_ref: vendorRef, wave: -1, status: 'rejected', responded_at: nowIso() }],
+          { onConflict: 'pickup_id,vendor_ref' }
+        );
+        await startNextWave(supabase, pickupId, null);
+        return { advanced: true, legacy: true };
+      }
+      return null; // late or unknown rejection
+    }
+
+    // Still waiting on someone in this ring?
+    const { data: open } = await supabase
+      .from('pickup_offers')
+      .select('vendor_ref')
+      .eq('pickup_id', pickupId)
+      .eq('status', 'offered')
+      .limit(1);
+    if (open && open.length) return { waiting: true };
+
+    console.log(`[DISPATCH] ring_all_rejected pickupId=${pickupId} ring=${pickup.dispatch_radius_km == null ? 'all' : pickup.dispatch_radius_km + 'km'}`);
+    await startNextWave(supabase, pickupId, currentWave);
+    return { advanced: true };
+  });
+}
+
+/** Customer cancelled: take the request off every vendor's screen. */
+async function cancelDispatch(pickupId) {
+  return withLock(String(pickupId), async () => {
+    const supabase = createServiceClient();
+    const { data } = await supabase
+      .from('pickup_offers')
+      .update({ status: 'withdrawn', responded_at: nowIso() })
+      .eq('pickup_id', pickupId)
+      .eq('status', 'offered')
+      .select('vendor_ref');
+    await withdrawFromVendors(supabase, pickupId, (data || []).map((r) => r.vendor_ref));
+  });
 }
 
 async function sweepExpiredOffersOnce() {
   const supabase = createServiceClient();
   const now = nowIso();
 
-  // Find offers that are still FINDING_VENDOR but already expired.
+  // Rings whose window has run out.
   const { data, error } = await supabase
     .from('pickups')
-    .select('id,assigned_vendor_ref,assignment_expires_at,status')
+    .select('id,dispatch_wave,assignment_expires_at,status')
     .eq('status', statusFindingVendor())
     .not('assignment_expires_at', 'is', null)
     .lt('assignment_expires_at', now)
     .limit(50);
-
   if (error) {
     console.warn('Dispatcher sweeper query failed:', error.message || error);
     return;
   }
 
-  for (const p of data || []) {
+  // Searches that never got going (e.g. the server restarted mid-dispatch).
+  const stuckBefore = new Date(Date.now() - 60 * 1000).toISOString();
+  const { data: stuck } = await supabase
+    .from('pickups')
+    .select('id,dispatch_wave,status')
+    .eq('status', statusFindingVendor())
+    .is('assignment_expires_at', null)
+    .lt('created_at', stuckBefore)
+    .limit(20);
+
+  for (const p of [...(data || []), ...(stuck || [])]) {
     try {
-      // Reuse timeout handler (it will restart dispatch if in-memory state is missing)
-      await handleOfferTimeout(p.id, { vendor_ref: p.assigned_vendor_ref });
+      await advanceWave(p.id, p.dispatch_wave == null ? null : Number(p.dispatch_wave));
     } catch (e) {
       console.warn('Dispatcher sweeper failed for pickup', p.id, e?.message || e);
     }
@@ -703,57 +768,18 @@ function startDispatcherSweeper() {
 module.exports = {
   dispatchPickup,
   confirmVendorAcceptance,
-  handleVendorRejection: async function (pickupId, assignedVendorRef) {
-    const supabase = createServiceClient();
-
-    // Record rejection (best-effort; does not block redispatch)
-    await recordVendorRejection(supabase, pickupId, assignedVendorRef);
-
-    // Atomically clear the assignment only if this vendor is currently offered.
-    const { data: cleared, error } = await supabase
-      .from('pickups')
-      .update({ assigned_vendor_ref: null, assignment_expires_at: null, status: statusFindingVendor() })
-      .eq('id', pickupId)
-      .eq('status', statusFindingVendor())
-      .eq('assigned_vendor_ref', assignedVendorRef)
-      .select('id,status,assigned_vendor_ref')
-      .maybeSingle();
-
-    if (error) throw error;
-    if (!cleared) {
-      // Late reject or mismatched vendor; ignore.
-      return null;
-    }
-
-    const state = dispatchState.get(pickupId);
-    if (!state) {
-      // Server likely restarted; rebuild dispatch state and continue, skipping this vendor.
-      await dispatchPickup(pickupId, { skipVendorRefs: [assignedVendorRef] });
-      return { restarted: true };
-    }
-
-    if (state.rejectedVendorRefs) state.rejectedVendorRefs.add(String(assignedVendorRef));
-
-    const current = state.candidates[state.index];
-    const curRef = vendorIdOf(current);
-    if (String(curRef) !== String(assignedVendorRef || '')) {
-      // The rejecting vendor isn't the current candidate anymore (timeout/advance happened);
-      // still keep it rejected and continue dispatch if needed.
-      await tryOfferNext(pickupId);
-      return { advanced: true, outOfOrder: true };
-    }
-
-    state.index += 1;
-    if (state.timer) {
-      clearTimeout(state.timer);
-      state.timer = null;
-    }
-    dispatchState.set(pickupId, state);
-    await tryOfferNext(pickupId);
-    return { advanced: true };
-  },
-  tryOfferNext,
+  handleVendorRejection,
+  cancelDispatch,
   startDispatcherSweeper,
   // exported for tests/debugging
-  _internal: { dispatchState, fetchOfferDetails },
+  _internal: {
+    RADII_KM,
+    WAVE_WINDOW_MS,
+    advanceWave,
+    sweepExpiredOffersOnce,
+    fetchOfferDetails,
+    haversineDistanceKm,
+    // Kept for older callers that cleared per-process timers; dispatch state now lives in the DB.
+    dispatchState: new Map(),
+  },
 };
