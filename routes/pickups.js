@@ -484,6 +484,15 @@ router.post('/:id/cancel', async (req, res) => {
       return res.status(409).json({ success: false, error: 'Completed pickups cannot be cancelled' });
     }
 
+    // Remember the assigned partner (cleared by the cancel) so they can be told.
+    let assignedBefore = null;
+    try {
+      const { data: before } = await createServiceClient().from('pickups').select('assigned_vendor_ref,status').eq('id', id).maybeSingle();
+      if (before && ['ASSIGNED', 'ON_THE_WAY'].includes(String(before.status).toUpperCase())) assignedBefore = before.assigned_vendor_ref || null;
+    } catch {
+      assignedBefore = null;
+    }
+
     // Prefer a security-definer RPC so this works without SUPABASE_SERVICE_ROLE_KEY.
     // Falls back to service-role update if RPC isn't present.
     try {
@@ -516,7 +525,7 @@ router.post('/:id/cancel', async (req, res) => {
     }
 
     // Take the request off every vendor's screen.
-    dispatcher.cancelDispatch(id).catch((e) => console.warn('[DISPATCH] cancel_withdraw_error', e?.message || e));
+    dispatcher.cancelDispatch(id, assignedBefore).catch((e) => console.warn('[DISPATCH] cancel_withdraw_error', e?.message || e));
 
     return res.json({ success: true, pickupId: id, status: 'CANCELLED' });
   } catch (e) {

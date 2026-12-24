@@ -403,3 +403,37 @@ test('popup offers carry photos and the customer price; accepting sets the agree
   await dispatcher.confirmVendorAcceptance('p1', 'A');
   assert.equal(pickupRow().agreed_amount, 900);
 });
+// ------------------------------------------------------------ vendor notices --
+const noticesTo = () => calls.filter((c) => c.url.endsWith('/api/vendor/notify')).map((c) => [c.body.vendor_id, c.body.title]);
+
+test('vendors are told when their offer is accepted, when they are released, and when the customer cancels', async () => {
+  reset({ pickup: boardPickup(), vendors: [vendor('A', 1), vendor('B', 2)] });
+  pickupRow().status = 'NO_VENDOR_AVAILABLE';
+  await board.placeBid(fake.client, { pickupId: 'p1', vendorRef: 'B', amount: 950 });
+  const bidB = fake.db.pickup_bids.find((x) => x.vendor_ref === 'B');
+  calls.length = 0;
+  await dispatcher.assignVendor('p1', 'B', { agreedAmount: 950, bidId: bidB.id });
+  await flush();
+  assert.deepEqual(noticesTo(), [['B', 'Customer accepted your offer']]);
+  assert.match(calls.find((c) => c.url.endsWith('/api/vendor/notify')).body.body, /₹950/);
+
+  calls.length = 0;
+  await dispatcher.releaseVendor('p1');
+  await flush();
+  assert.deepEqual(noticesTo(), [['B', 'Customer chose another partner']]);
+
+  calls.length = 0;
+  pickupRow().status = 'CANCELLED';
+  await dispatcher.cancelDispatch('p1', 'A');
+  await flush();
+  assert.deepEqual(noticesTo(), [['A', 'Pickup cancelled by the customer']]);
+});
+
+test('taking an order from the board yourself sends no notice', async () => {
+  reset({ pickup: boardPickup(), vendors: [vendor('A', 1)] });
+  pickupRow().status = 'NO_VENDOR_AVAILABLE';
+  calls.length = 0;
+  await dispatcher.assignVendor('p1', 'A', { agreedAmount: 900 });
+  await flush();
+  assert.deepEqual(noticesTo(), []);
+});

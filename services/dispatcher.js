@@ -403,6 +403,32 @@ async function withdrawFromVendors(supabase, pickupId, vendorRefs) {
   }
 }
 
+// Tell one vendor about a change (push notification + in-app notice).
+// Best effort: never blocks or fails the caller.
+function notifyVendor(supabase, vendorRef, { title, body, requestId }) {
+  (async () => {
+    try {
+      const [v] = await fetchVendorsByRef(supabase, [String(vendorRef)]);
+      const offerUrl = v ? offerUrlOf(v) : null;
+      if (!offerUrl) return;
+      const u = new URL(offerUrl);
+      u.pathname = '/api/vendor/notify';
+      u.search = '';
+      await fetchWithTimeout(
+        u.toString(),
+        {
+          method: 'POST',
+          headers: vendorHeaders(),
+          body: JSON.stringify({ vendor_id: String(vendorRef), title, body, request_id: requestId, tag: `${title}-${requestId}` }),
+        },
+        15000
+      );
+    } catch (e) {
+      console.warn('[DISPATCH] notify_vendor_failed', e?.message || e);
+    }
+  })();
+}
+
 // Close the current ring (if any) and open the next ring that has vendors.
 // `expectedWave` is the ring the caller believes is current (null = none yet);
 // if another worker already moved on, this call does nothing.
@@ -656,6 +682,11 @@ async function assignVendorUnlocked(supabase, pickupId, vendorRef, { agreedAmoun
   // Price offers: the chosen one is accepted, every other pending one declined.
   if (bidId) {
     await supabase.from('pickup_bids').update({ status: 'accepted', updated_at: now }).eq('id', bidId);
+    notifyVendor(supabase, vendorRef, {
+      title: 'Customer accepted your offer',
+      body: `${agreedAmount ? `₹${Math.round(agreedAmount).toLocaleString('en-IN')} · ` : ''}The pickup is in your Active list.`,
+      requestId: pickupId,
+    });
   }
   await supabase
     .from('pickup_bids')
@@ -713,6 +744,11 @@ function releaseVendor(pickupId) {
       .eq('status', 'declined');
 
     console.log(`[DISPATCH] vendor_released pickupId=${pickupId} vendor_id=${released}`);
+    notifyVendor(supabase, released, {
+      title: 'Customer chose another partner',
+      body: 'You do not need to go for this pickup.',
+      requestId: pickupId,
+    });
     await restartDispatch(supabase, pickupId);
     return { released };
   });
@@ -841,10 +877,17 @@ async function handleVendorRejection(pickupId, assignedVendorRef) {
   });
 }
 
-/** Customer cancelled: take the request off every vendor's screen. */
-async function cancelDispatch(pickupId) {
+/** Customer cancelled: take the request off every vendor's screen and tell the assigned partner. */
+async function cancelDispatch(pickupId, assignedVendorRef = null) {
   return withLock(String(pickupId), async () => {
     const supabase = createServiceClient();
+    if (assignedVendorRef) {
+      notifyVendor(supabase, assignedVendorRef, {
+        title: 'Pickup cancelled by the customer',
+        body: 'You do not need to go for this pickup.',
+        requestId: pickupId,
+      });
+    }
     const { data } = await supabase
       .from('pickup_offers')
       .update({ status: 'withdrawn', responded_at: nowIso() })
