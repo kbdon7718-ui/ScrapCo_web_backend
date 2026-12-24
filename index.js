@@ -68,6 +68,9 @@ app.use(cors());
 // JSON body parser enable karte hain.
 // How: express.json() incoming request body ko parse karke req.body banata hai.
 // Extra: verify hook me raw body store kar rahe hain (webhook signature verify jaise cases me useful).
+// Reference photo uploads are larger than normal API calls (one resized photo
+// per request). Only this route gets the higher limit.
+app.use('/api/pickups/media', express.json({ limit: '8mb' }));
 app.use(
   express.json({
     // verify function har request ki raw body buffer deta hai.

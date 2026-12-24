@@ -385,5 +385,115 @@ router.post('/pickup-done', async (req, res) => {
   }
 });
 
+// -----------------------------------------------------------------------------
+// Open orders board (signed by the vendor backend, like accept/reject)
+// -----------------------------------------------------------------------------
+const board = require('../services/board');
+
+function vendorRefOf(body) {
+  const raw = body.vendor_id || body.vendorId || body.assignedVendorRef;
+  return raw != null ? String(raw).trim() : '';
+}
+
+function pickupIdOf(body) {
+  const raw = body.request_id || body.requestId || body.pickup_id || body.pickupId;
+  return raw != null ? String(raw).trim() : '';
+}
+
+async function rememberVendorDisplay(vendorRef, body) {
+  const vendorName = String(body.vendor_name || body.vendorName || '').trim();
+  const vendorPhone = String(body.vendor_phone || body.vendorPhone || '').trim();
+  if (!vendorName && !vendorPhone) return;
+  try {
+    await createServiceClient()
+      .from('vendor_backends')
+      .update({ ...(vendorName ? { vendor_name: vendorName } : {}), ...(vendorPhone ? { vendor_phone: vendorPhone } : {}) })
+      .eq('vendor_id', vendorRef);
+  } catch (e) {
+    console.warn('vendor display details update failed', e?.message || e);
+  }
+}
+
+// POST /api/vendor/board  { vendor_id, latitude?, longitude? }
+router.post('/board', async (req, res) => {
+  const sig = verifyVendorSignature(req);
+  if (!sig.ok) return res.status(401).json({ success: false, error: sig.error });
+  const body = req.body || {};
+  const vendorRef = vendorRefOf(body);
+  if (!vendorRef) return res.status(400).json({ success: false, error: 'vendor_id is required' });
+  try {
+    const posts = await board.listBoard(createServiceClient(), vendorRef, body);
+    return res.json({ success: true, radiusKm: board.BOARD_RADIUS_KM, posts });
+  } catch (e) {
+    console.error('Board list failed', e);
+    return res.status(500).json({ success: false, error: 'Could not load open orders' });
+  }
+});
+
+// POST /api/vendor/board/accept  { vendor_id, request_id }
+// Take an open order at the customer's price (first vendor wins).
+router.post('/board/accept', async (req, res) => {
+  const sig = verifyVendorSignature(req);
+  if (!sig.ok) return res.status(401).json({ success: false, error: sig.error });
+  const body = req.body || {};
+  const vendorRef = vendorRefOf(body);
+  const pickupId = pickupIdOf(body);
+  if (!vendorRef || !pickupId) return res.status(400).json({ success: false, error: 'vendor_id and request_id are required' });
+  try {
+    const { data: row } = await createServiceClient().from('pickups').select('expected_amount').eq('id', pickupId).maybeSingle();
+    const result = await dispatcher.assignVendor(pickupId, vendorRef, {
+      agreedAmount: row?.expected_amount != null ? Number(row.expected_amount) : null,
+    });
+    if (!result) return res.status(409).json({ success: false, error: 'This order was already taken or is no longer open.' });
+    await rememberVendorDisplay(vendorRef, body);
+    return res.json({ success: true, pickup: result });
+  } catch (e) {
+    console.error('Board accept failed', e);
+    return res.status(500).json({ success: false, error: 'Could not take this order' });
+  }
+});
+
+// POST /api/vendor/bids  { vendor_id, request_id, amount, note? }
+router.post('/bids', async (req, res) => {
+  const sig = verifyVendorSignature(req);
+  if (!sig.ok) return res.status(401).json({ success: false, error: sig.error });
+  const body = req.body || {};
+  const vendorRef = vendorRefOf(body);
+  const pickupId = pickupIdOf(body);
+  if (!vendorRef || !pickupId) return res.status(400).json({ success: false, error: 'vendor_id and request_id are required' });
+  try {
+    const result = await board.placeBid(createServiceClient(), {
+      pickupId,
+      vendorRef,
+      vendorName: String(body.vendor_name || body.vendorName || '').trim(),
+      amount: body.amount,
+      note: body.note,
+    });
+    if (result.error) return res.status(result.status || 400).json({ success: false, error: result.error });
+    await rememberVendorDisplay(vendorRef, body);
+    return res.json({ success: true, offer: result.bid });
+  } catch (e) {
+    console.error('Bid failed', e);
+    return res.status(500).json({ success: false, error: 'Could not send your offer' });
+  }
+});
+
+// POST /api/vendor/bids/withdraw  { vendor_id, request_id }
+router.post('/bids/withdraw', async (req, res) => {
+  const sig = verifyVendorSignature(req);
+  if (!sig.ok) return res.status(401).json({ success: false, error: sig.error });
+  const body = req.body || {};
+  const vendorRef = vendorRefOf(body);
+  const pickupId = pickupIdOf(body);
+  if (!vendorRef || !pickupId) return res.status(400).json({ success: false, error: 'vendor_id and request_id are required' });
+  try {
+    const result = await board.withdrawBid(createServiceClient(), { pickupId, vendorRef });
+    return res.json({ success: true, ...result });
+  } catch (e) {
+    console.error('Bid withdraw failed', e);
+    return res.status(500).json({ success: false, error: 'Could not withdraw your offer' });
+  }
+});
+
 module.exports = router;
 

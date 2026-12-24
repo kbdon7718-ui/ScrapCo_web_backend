@@ -94,10 +94,16 @@ async function fetchVendorInfoByRef(vendorRef) {
 
 const PICKUP_SELECT =
   'id,status,address,latitude,longitude,time_slot,assigned_vendor_ref,assignment_expires_at,cancelled_at,completed_at,created_at,' +
-  'pickup_items(id,estimated_quantity,scrap_type_id,scrap_types(*))';
+  'expected_amount,agreed_amount,pickup_items(id,estimated_quantity,scrap_type_id,scrap_types(*))';
+// Same list for databases where migration 009 (prices) is not applied yet.
+const PICKUP_SELECT_BASIC = PICKUP_SELECT.replace('expected_amount,agreed_amount,', '');
+
+const media = require('../services/media');
+const board = require('../services/board');
 
 // Customer-facing shape for one pickup (status tracking + partner details).
-async function toCustomerPickup(data) {
+// `extras` carries photos and price offers loaded in bulk for the list.
+async function toCustomerPickup(data, extras = {}) {
   const assignedVendorRef = data.assigned_vendor_ref || null;
   const status = String(data.status || '').toUpperCase();
   // Partner details are only shared once the partner has accepted.
@@ -139,6 +145,12 @@ async function toCustomerPickup(data) {
     createdAt: data.created_at,
     vendor: vendor ? { name: vendor.name || null, phone: vendor.phone || null } : null,
     etaMinutes,
+    expectedAmount: data.expected_amount != null ? Number(data.expected_amount) : null,
+    agreedAmount: data.agreed_amount != null ? Number(data.agreed_amount) : null,
+    photos: (extras.photos || []).map((p) => p.url),
+    offers: status === 'FINDING_VENDOR' || status === 'NO_VENDOR_AVAILABLE' ? extras.offers || [] : [],
+    // The customer can swap the partner until the trip has started.
+    canChangePartner: status === 'ASSIGNED',
     items: (data.pickup_items || []).map((it) => ({
       id: it.id,
       scrapTypeId: it.scrap_type_id,
@@ -189,6 +201,15 @@ function validatePickupBody(body) {
     return 'Name is too long.';
   }
 
+  if (board.parseAmount(body.expectedAmount) === undefined) {
+    return 'Expected price must be between ₹1 and ₹1,00,00,000.';
+  }
+  if (body.mediaPaths != null) {
+    if (!Array.isArray(body.mediaPaths) || body.mediaPaths.length > media.MAX_PHOTOS) {
+      return `You can add up to ${media.MAX_PHOTOS} photos.`;
+    }
+  }
+
   return null;
 }
 
@@ -202,14 +223,32 @@ router.get('/', async (req, res) => {
     if (!jwt) return res.status(401).json({ success: false, error: 'Missing Authorization Bearer token' });
 
     const supabase = createAnonClientWithJwt(jwt);
-    const { data, error } = await supabase
-      .from('pickups')
-      .select(PICKUP_SELECT)
-      .order('created_at', { ascending: false })
-      .limit(30);
+    const list = (select) =>
+      supabase.from('pickups').select(select).order('created_at', { ascending: false }).limit(30);
+    let { data, error } = await list(PICKUP_SELECT);
+    if (error && /expected_amount|agreed_amount/i.test(error.message || '')) ({ data, error } = await list(PICKUP_SELECT_BASIC));
 
     if (error) return res.status(400).json({ success: false, error: error.message });
-    const pickups = await Promise.all((data || []).map((row) => toCustomerPickup(row)));
+
+    // RLS above guarantees these are the customer's own pickups; photos and
+    // offers are read with the service role.
+    const ids = (data || []).map((r) => r.id);
+    let photos = new Map();
+    let offers = new Map();
+    try {
+      const service = createServiceClient();
+      [photos, offers] = await Promise.all([
+        media.signedPhotosByPickup(service, ids, 3600),
+        board.pendingBidsByPickup(service, ids),
+      ]);
+    } catch (e) {
+      console.warn('pickup extras unavailable', e?.message || e);
+    }
+    const pickups = await Promise.all(
+      (data || []).map((row) =>
+        toCustomerPickup(row, { photos: photos.get(String(row.id)), offers: offers.get(String(row.id)) })
+      )
+    );
     return res.json({ success: true, pickups });
   } catch (err) {
     console.error('Error listing pickups:', err);
@@ -287,6 +326,31 @@ router.post('/', async (req, res) => {
     const pickupId = data;
 
     console.log(`[DISPATCH] pickup_created pickupId=${pickupId}`);
+
+    // Expected price and reference photos (saved before dispatch so the first
+    // vendors already see them). Failures here never block the booking.
+    const expectedAmount = board.parseAmount(req.body.expectedAmount);
+    const mediaPaths = Array.isArray(req.body.mediaPaths) ? req.body.mediaPaths.map(String) : [];
+    if (pickupId && (expectedAmount || mediaPaths.length)) {
+      try {
+        const service = createServiceClient();
+        const { data: userData } = await supabase.auth.getUser(jwt);
+        const userId = userData?.user?.id;
+        if (expectedAmount) {
+          const { error: amountErr } = await service.from('pickups').update({ expected_amount: expectedAmount }).eq('id', pickupId);
+          if (amountErr) console.warn('expected_amount save failed', amountErr.message);
+        }
+        const own = userId ? [...new Set(mediaPaths)].filter((p) => media.isOwnUploadPath(userId, p)) : [];
+        if (own.length) {
+          const { error: mediaErr } = await service.from('pickup_media').insert(
+            own.map((storage_path) => ({ pickup_id: pickupId, customer_id: userId, media_type: 'image', storage_path }))
+          );
+          if (mediaErr) console.warn('pickup_media save failed', mediaErr.message);
+        }
+      } catch (e) {
+        console.warn('pickup extras save failed', e?.message || e);
+      }
+    }
 
     // Kick off dispatch in background (do not block response)
     try {
@@ -490,6 +554,107 @@ router.post('/accepted', async (req, res) => {
   } catch (e) {
     console.error('Pickup accepted notify failed', e);
     return res.status(500).json({ success: false, error: 'Pickup accepted notify failed' });
+  }
+});
+
+// The customer's own pickup (RLS), or null.
+async function ownPickup(jwt, id) {
+  const anon = createAnonClientWithJwt(jwt);
+  const { data } = await anon.from('pickups').select('id,status').eq('id', id).maybeSingle();
+  return data || null;
+}
+
+/**
+ * POST /api/pickups/media  { dataUrl }
+ * Upload one reference photo while booking. Returns a storage path to send
+ * with the booking as `mediaPaths`. The client resizes photos before upload.
+ */
+router.post('/media', async (req, res) => {
+  try {
+    const jwt = getBearerToken(req);
+    if (!jwt) return res.status(401).json({ success: false, error: 'Please sign in to add photos.' });
+    const anon = createAnonClientWithJwt(jwt);
+    const { data: userData, error: userErr } = await anon.auth.getUser(jwt);
+    const userId = userData?.user?.id;
+    if (userErr || !userId) return res.status(401).json({ success: false, error: 'Please sign in again.' });
+
+    let file;
+    try {
+      file = media.parseImageDataUrl(req.body?.dataUrl);
+    } catch (e) {
+      return res.status(400).json({ success: false, error: e.message });
+    }
+
+    const path = media.uploadPhotoPath(userId, file.ext);
+    const { error } = await createServiceClient()
+      .storage.from(media.BUCKET)
+      .upload(path, file.buffer, { contentType: file.contentType, upsert: false });
+    if (error) {
+      console.warn('photo upload failed', error.message || error);
+      return res.status(502).json({ success: false, error: 'Could not upload the photo. Please try again.' });
+    }
+    return res.status(201).json({ success: true, path });
+  } catch (e) {
+    console.error('photo upload error', e);
+    return res.status(500).json({ success: false, error: 'Could not upload the photo' });
+  }
+});
+
+/**
+ * POST /api/pickups/:id/offers/:offerId/accept
+ * The customer picks a vendor's price offer; that vendor gets the order.
+ */
+router.post('/:id/offers/:offerId/accept', async (req, res) => {
+  try {
+    const jwt = getBearerToken(req);
+    if (!jwt) return res.status(401).json({ success: false, error: 'Missing Authorization Bearer token' });
+    const id = String(req.params.id || '').trim();
+    const offerId = String(req.params.offerId || '').trim();
+    if (!(await ownPickup(jwt, id))) return res.status(404).json({ success: false, error: 'pickup not found' });
+
+    const service = createServiceClient();
+    const { data: bid } = await service
+      .from('pickup_bids')
+      .select('id,vendor_ref,amount,status')
+      .eq('id', offerId)
+      .eq('pickup_id', id)
+      .maybeSingle();
+    if (!bid || bid.status !== 'pending') {
+      return res.status(409).json({ success: false, error: 'This offer is no longer available.' });
+    }
+
+    const result = await dispatcher.assignVendor(id, String(bid.vendor_ref), {
+      agreedAmount: Number(bid.amount),
+      bidId: bid.id,
+    });
+    if (!result) return res.status(409).json({ success: false, error: 'This pickup already has a partner.' });
+    return res.json({ success: true, pickup: result });
+  } catch (e) {
+    console.error('accept offer failed', e);
+    return res.status(500).json({ success: false, error: 'Could not accept this offer' });
+  }
+});
+
+/**
+ * POST /api/pickups/:id/change-partner
+ * Release the assigned partner before the trip starts and look for another one.
+ */
+router.post('/:id/change-partner', async (req, res) => {
+  try {
+    const jwt = getBearerToken(req);
+    if (!jwt) return res.status(401).json({ success: false, error: 'Missing Authorization Bearer token' });
+    const id = String(req.params.id || '').trim();
+    const owned = await ownPickup(jwt, id);
+    if (!owned) return res.status(404).json({ success: false, error: 'pickup not found' });
+    if (String(owned.status).toUpperCase() !== 'ASSIGNED') {
+      return res.status(409).json({ success: false, error: 'The partner can only be changed before they start the trip.' });
+    }
+    const result = await dispatcher.releaseVendor(id);
+    if (!result) return res.status(409).json({ success: false, error: 'The partner can only be changed before they start the trip.' });
+    return res.json({ success: true, status: 'FINDING_VENDOR' });
+  } catch (e) {
+    console.error('change partner failed', e);
+    return res.status(500).json({ success: false, error: 'Could not change the partner' });
   }
 });
 

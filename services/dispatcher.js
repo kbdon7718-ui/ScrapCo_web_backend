@@ -1,4 +1,5 @@
 const { createServiceClient } = require('../supabase/client');
+const { signedPhotosByPickup } = require('./media');
 
 /*
  * Radius broadcast dispatch
@@ -307,6 +308,17 @@ async function fetchVendors(supabase) {
   return all.filter((v) => v?.is_available !== false);
 }
 
+// Vendors the customer released from this order; they are never offered it again.
+async function fetchBlockedRefs(supabase, pickupId) {
+  try {
+    const { data, error } = await supabase.from('pickup_vendor_blocks').select('vendor_ref').eq('pickup_id', pickupId);
+    if (error) return new Set();
+    return new Set((data || []).map((r) => String(r.vendor_ref)));
+  } catch {
+    return new Set();
+  }
+}
+
 async function fetchVendorsByRef(supabase, refs) {
   if (!refs.length) return [];
   const { data } = await supabase.from('vendor_backends').select('*').in('vendor_id', refs);
@@ -418,6 +430,7 @@ async function startNextWave(supabase, pickupId, expectedWave) {
 
   const { data: previous } = await supabase.from('pickup_offers').select('vendor_ref').eq('pickup_id', pickupId);
   const alreadyOffered = new Set((previous || []).map((r) => String(r.vendor_ref)));
+  for (const ref of await fetchBlockedRefs(supabase, pickupId)) alreadyOffered.add(ref);
   const vendors = (await fetchVendors(supabase)).filter((v) => !alreadyOffered.has(vendorIdOf(v)));
 
   const origin = pickupCoords(pickup);
@@ -490,10 +503,14 @@ async function startNextWave(supabase, pickupId, expectedWave) {
     );
 
     if (!prepared) {
-      const [scrapSummary, details] = await Promise.all([
+      const [scrapSummary, details, photos] = await Promise.all([
         fetchScrapSummary(supabase, pickupId),
         fetchOfferDetails(supabase, pickup),
+        signedPhotosByPickup(supabase, [pickupId], 6 * 3600),
       ]);
+      const list = photos.get(String(pickupId)) || [];
+      if (list.length) details.photos = list.map((p) => p.url);
+      if (pickup.expected_amount != null) details.expected_amount = Number(pickup.expected_amount);
       prepared = { scrapSummary, details };
     }
 
@@ -553,47 +570,151 @@ async function startNextWave(supabase, pickupId, expectedWave) {
  * Used after booking and when the customer taps "Find a partner again".
  */
 async function dispatchPickup(pickupId) {
+  return withLock(String(pickupId), () => restartDispatch(createServiceClient(), pickupId));
+}
+
+// Fresh search from the smallest ring. Caller must hold the pickup lock.
+async function restartDispatch(supabase, pickupId) {
+  console.log(`[DISPATCH] dispatch_start pickupId=${pickupId}`);
+
+  const pickup = await fetchPickup(supabase, pickupId);
+  if (!pickup) {
+    console.warn(`[DISPATCH] pickup_not_found pickupId=${pickupId}`);
+    return;
+  }
+  if (isTerminalStatus(pickup.status)) {
+    console.log(`[DISPATCH] dispatch_ignored_terminal pickupId=${pickupId} status=${pickup.status}`);
+    return;
+  }
+
+  // Forget earlier rounds so every vendor (except released ones) can be asked again.
+  const { data: open } = await supabase
+    .from('pickup_offers')
+    .select('vendor_ref')
+    .eq('pickup_id', pickupId)
+    .eq('status', 'offered');
+  const openRefs = (open || []).map((r) => r.vendor_ref);
+  await supabase.from('pickup_offers').delete().eq('pickup_id', pickupId);
+  if (openRefs.length) withdrawFromVendors(supabase, pickupId, openRefs);
+
+  const { data: reset, error } = await supabase
+    .from('pickups')
+    .update({
+      status: statusFindingVendor(),
+      dispatch_wave: null,
+      dispatch_radius_km: null,
+      assigned_vendor_ref: null,
+      assignment_expires_at: null,
+    })
+    .eq('id', pickupId)
+    .in('status', ['REQUESTED', statusNoVendorAvailable(), statusFindingVendor()])
+    .select('id')
+    .maybeSingle();
+  if (error) throw error;
+  if (!reset) return;
+
+  await startNextWave(supabase, pickupId, null);
+}
+
+const OPEN_STATUSES = [statusFindingVendor(), statusNoVendorAvailable()];
+
+// Give an open order to one vendor (board "Accept", or the customer picking a
+// price offer). First caller wins; open popup offers are withdrawn from others.
+async function assignVendorUnlocked(supabase, pickupId, vendorRef, { agreedAmount = null, bidId = null } = {}) {
+  const pickup = await fetchPickup(supabase, pickupId);
+  if (!pickup || !OPEN_STATUSES.includes(pickup.status)) return null;
+  if ((await fetchBlockedRefs(supabase, pickupId)).has(vendorRef)) return null;
+
+  const { data, error } = await supabase
+    .from('pickups')
+    .update({
+      status: statusAssigned(),
+      assigned_vendor_ref: vendorRef,
+      assignment_expires_at: null,
+      agreed_amount: agreedAmount,
+    })
+    .eq('id', pickupId)
+    .in('status', OPEN_STATUSES)
+    .select('id,status,assigned_vendor_ref,agreed_amount')
+    .maybeSingle();
+  if (error) throw error;
+  if (!data) return null;
+
+  const now = nowIso();
+  const { data: others } = await supabase
+    .from('pickup_offers')
+    .update({ status: 'withdrawn', responded_at: now })
+    .eq('pickup_id', pickupId)
+    .eq('status', 'offered')
+    .select('vendor_ref');
+  withdrawFromVendors(
+    supabase,
+    pickupId,
+    (others || []).map((r) => r.vendor_ref).filter((ref) => String(ref) !== vendorRef)
+  );
+
+  // Price offers: the chosen one is accepted, every other pending one declined.
+  if (bidId) {
+    await supabase.from('pickup_bids').update({ status: 'accepted', updated_at: now }).eq('id', bidId);
+  }
+  await supabase
+    .from('pickup_bids')
+    .update({ status: 'declined', updated_at: now })
+    .eq('pickup_id', pickupId)
+    .eq('status', 'pending');
+
+  console.log(`[DISPATCH] assigned pickupId=${pickupId} vendor_id=${vendorRef} agreed=${agreedAmount ?? '-'}`);
+  return data;
+}
+
+function assignVendor(pickupId, vendorRef, options) {
+  const ref = String(vendorRef || '').trim();
+  if (!pickupId || !ref) return Promise.resolve(null);
+  return withLock(String(pickupId), () => assignVendorUnlocked(createServiceClient(), pickupId, ref, options));
+}
+
+/**
+ * Customer does not want the assigned partner (before the trip starts).
+ * That vendor is blocked for this order, other vendors' declined price
+ * offers become open again, and the search restarts from the smallest ring.
+ */
+function releaseVendor(pickupId) {
   return withLock(String(pickupId), async () => {
     const supabase = createServiceClient();
-    console.log(`[DISPATCH] dispatch_start pickupId=${pickupId}`);
-
     const pickup = await fetchPickup(supabase, pickupId);
-    if (!pickup) {
-      console.warn(`[DISPATCH] pickup_not_found pickupId=${pickupId}`);
-      return;
-    }
-    if (isTerminalStatus(pickup.status)) {
-      console.log(`[DISPATCH] dispatch_ignored_terminal pickupId=${pickupId} status=${pickup.status}`);
-      return;
-    }
+    if (!pickup || pickup.status !== statusAssigned() || !pickup.assigned_vendor_ref) return null;
+    const released = String(pickup.assigned_vendor_ref);
 
-    // Fresh search: forget earlier rounds so every vendor can be asked again.
-    const { data: open } = await supabase
-      .from('pickup_offers')
-      .select('vendor_ref')
-      .eq('pickup_id', pickupId)
-      .eq('status', 'offered');
-    const openRefs = (open || []).map((r) => r.vendor_ref);
-    await supabase.from('pickup_offers').delete().eq('pickup_id', pickupId);
-    if (openRefs.length) withdrawFromVendors(supabase, pickupId, openRefs);
+    await supabase
+      .from('pickup_vendor_blocks')
+      .upsert([{ pickup_id: pickupId, vendor_ref: released }], { onConflict: 'pickup_id,vendor_ref' });
 
-    const { data: reset, error } = await supabase
+    const { data, error } = await supabase
       .from('pickups')
-      .update({
-        status: statusFindingVendor(),
-        dispatch_wave: null,
-        dispatch_radius_km: null,
-        assigned_vendor_ref: null,
-        assignment_expires_at: null,
-      })
+      .update({ status: statusFindingVendor(), assigned_vendor_ref: null, assignment_expires_at: null, agreed_amount: null })
       .eq('id', pickupId)
-      .in('status', ['REQUESTED', statusNoVendorAvailable(), statusFindingVendor()])
+      .eq('status', statusAssigned())
+      .eq('assigned_vendor_ref', released)
       .select('id')
       .maybeSingle();
     if (error) throw error;
-    if (!reset) return;
+    if (!data) return null;
 
-    await startNextWave(supabase, pickupId, null);
+    const now = nowIso();
+    await supabase
+      .from('pickup_bids')
+      .update({ status: 'withdrawn', updated_at: now })
+      .eq('pickup_id', pickupId)
+      .eq('vendor_ref', released);
+    await supabase
+      .from('pickup_bids')
+      .update({ status: 'pending', updated_at: now })
+      .eq('pickup_id', pickupId)
+      .eq('status', 'declined');
+
+    console.log(`[DISPATCH] vendor_released pickupId=${pickupId} vendor_id=${released}`);
+    await restartDispatch(supabase, pickupId);
+    return { released };
   });
 }
 
@@ -628,11 +749,18 @@ async function confirmVendorAcceptance(pickupId, assignedVendorRef) {
       pickup.assignment_expires_at &&
       new Date(pickup.assignment_expires_at).getTime() + ACCEPT_GRACE_MS >= now;
     if (!offerOpen && !legacyOpen) return null;
+    if ((await fetchBlockedRefs(supabase, pickupId)).has(vendorRef)) return null;
 
-    // First accept wins: the status check makes this atomic.
+    // First accept wins: the status check makes this atomic. Accepting the
+    // request means accepting the customer's price, if they set one.
     const { data, error } = await supabase
       .from('pickups')
-      .update({ status: statusAssigned(), assigned_vendor_ref: vendorRef, assignment_expires_at: null })
+      .update({
+        status: statusAssigned(),
+        assigned_vendor_ref: vendorRef,
+        assignment_expires_at: null,
+        ...(pickup.expected_amount != null ? { agreed_amount: pickup.expected_amount } : {}),
+      })
       .eq('id', pickupId)
       .eq('status', statusFindingVendor())
       .select('id,status,assigned_vendor_ref')
@@ -653,6 +781,11 @@ async function confirmVendorAcceptance(pickupId, assignedVendorRef) {
       .eq('status', 'offered')
       .select('vendor_ref');
     withdrawFromVendors(supabase, pickupId, (others || []).map((r) => r.vendor_ref));
+    await supabase
+      .from('pickup_bids')
+      .update({ status: 'declined', updated_at: nowIso() })
+      .eq('pickup_id', pickupId)
+      .eq('status', 'pending');
 
     console.log(`[DISPATCH] accepted pickupId=${pickupId} vendor_id=${vendorRef} withdrawn=${(others || []).length}`);
     return data;
@@ -718,6 +851,11 @@ async function cancelDispatch(pickupId) {
       .eq('pickup_id', pickupId)
       .eq('status', 'offered')
       .select('vendor_ref');
+    await supabase
+      .from('pickup_bids')
+      .update({ status: 'withdrawn', updated_at: nowIso() })
+      .eq('pickup_id', pickupId)
+      .eq('status', 'pending');
     await withdrawFromVendors(supabase, pickupId, (data || []).map((r) => r.vendor_ref));
   });
 }
@@ -770,6 +908,9 @@ module.exports = {
   confirmVendorAcceptance,
   handleVendorRejection,
   cancelDispatch,
+  assignVendor,
+  releaseVendor,
+  OPEN_STATUSES,
   startDispatcherSweeper,
   // exported for tests/debugging
   _internal: {
