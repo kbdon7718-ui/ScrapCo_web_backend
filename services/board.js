@@ -66,6 +66,7 @@ function itemsOf(row) {
     return {
       scrapTypeId: it.scrap_type_id,
       name: it.scrap_types?.name || 'Scrap',
+      category: it.scrap_types?.category || null,
       unit,
       quantity: Number.isFinite(qty) && qty > 0 ? qty : null,
     };
@@ -97,7 +98,7 @@ async function listBoard(supabase, vendorRef, given = {}) {
   const since = new Date(Date.now() - BOARD_MAX_AGE_DAYS * 24 * 3600 * 1000).toISOString();
   const { data: rows, error } = await supabase
     .from('pickups')
-    .select('id,status,address,latitude,longitude,time_slot,created_at,expected_amount,pickup_items(estimated_quantity,scrap_type_id,scrap_types(name,unit))')
+    .select('id,status,address,latitude,longitude,time_slot,created_at,expected_amount,pickup_items(estimated_quantity,scrap_type_id,scrap_types(name,unit,category))')
     .in('status', dispatcher.OPEN_STATUSES)
     .gte('created_at', since)
     .order('created_at', { ascending: false })
@@ -133,7 +134,7 @@ async function listBoard(supabase, vendorRef, given = {}) {
       timeSlot: row.time_slot || null,
       area: areaOf(row.address),
       distanceKm,
-      items: items.map(({ name, unit, quantity }) => ({ name, unit, quantity })),
+      items: items.map(({ name, unit, quantity, category }) => ({ name, unit, quantity, category })),
       estimatedAmount: estimate(items, rates),
       expectedAmount: row.expected_amount != null ? Number(row.expected_amount) : null,
       photos: (photos.get(String(row.id)) || []).map((p) => p.url),

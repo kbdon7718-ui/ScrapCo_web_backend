@@ -290,7 +290,7 @@ function boardPickup(extra = {}) {
     longitude: BASE.lng,
     address: 'House 12, Gali 4, Sector 5, Narnaul',
     expected_amount: 900,
-    pickup_items: [{ estimated_quantity: 10, scrap_type_id: 't1', scrap_types: { name: 'Iron', unit: 'kg' } }],
+    pickup_items: [{ estimated_quantity: 10, scrap_type_id: 't1', scrap_types: { name: 'Iron', unit: 'kg', category: 'recyclables' } }],
     ...extra,
   };
 }
@@ -308,6 +308,7 @@ test('board lists open orders without private details', async () => {
   assert.equal(post.expectedAmount, 900);
   assert.deepEqual(post.photos, ['https://signed.example/uploads/u/x.jpg']);
   assert.equal(post.distanceKm, 1);
+  assert.deepEqual(post.items, [{ name: 'Iron', unit: 'kg', quantity: 10, category: 'recyclables' }]);
   for (const key of ['address', 'latitude', 'longitude', 'customer_id', 'customerName', 'phone']) {
     assert.equal(post[key], undefined, `board must not expose ${key}`);
   }
