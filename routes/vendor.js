@@ -1,6 +1,7 @@
 const express = require('express');
 
 const { verifyVendorSignature } = require('../vendor/security');
+const locationGuard = require('../vendor/locationGuard');
 const { createServiceClient } = require('../supabase/client');
 const dispatcher = require('../services/dispatcher');
 
@@ -56,23 +57,55 @@ router.post('/accept', async (req, res) => {
 });
 
 // POST /api/vendor/location
-// Vendor backend posts its latest location and endpoint info.
-// NOTE: This endpoint is intentionally unauthenticated for now (write-only presence updates).
+// Vendor backend posts its latest location and, when registering, its offer_url
+// (the address this server later POSTs pickup offers to).
+//
+// Security: requests carry an HMAC `x-scrapco-signature` (same VENDOR_WEBHOOK_SECRET
+// as the other vendor routes). Only a signed request may register a vendor or set /
+// change offer_url. Unsigned pings (old vendor backends) may only refresh the
+// coordinates of an already registered vendor, and are refused completely once
+// ALLOW_UNSIGNED_VENDOR_LOCATION=false. offer_url must be a public URL.
+const unsignedWarnedAt = new Map();
+function warnUnsignedOnce(vendorId) {
+  const last = unsignedWarnedAt.get(vendorId) || 0;
+  if (Date.now() - last < 60 * 60 * 1000) return;
+  unsignedWarnedAt.set(vendorId, Date.now());
+  console.warn(`[VENDOR] unsigned location ping from ${vendorId}. Update the vendor backend, then set ALLOW_UNSIGNED_VENDOR_LOCATION=false`);
+}
+
 router.post('/location', async (req, res) => {
+  const auth = locationGuard.authorizeLocation(req, verifyVendorSignature);
+  if (!auth.allow) return res.status(auth.status).json({ success: false, error: auth.error });
+
   const body = req.body || {};
   const { vendor_id, vendorId, vendorRef } = body;
   const incomingVendorId = vendor_id || vendorId || vendorRef;
   const vendorIdFinal = incomingVendorId != null ? String(incomingVendorId).trim() : '';
 
   if (!vendorIdFinal) return res.status(400).json({ success: false, error: 'vendor_id is required' });
+  if (vendorIdFinal.length > 100) return res.status(400).json({ success: false, error: 'vendor_id is too long' });
 
   const latitudeRaw = body.latitude;
   const longitudeRaw = body.longitude;
   const latitudeNum = typeof latitudeRaw === 'string' ? Number.parseFloat(latitudeRaw) : latitudeRaw;
   const longitudeNum = typeof longitudeRaw === 'string' ? Number.parseFloat(longitudeRaw) : longitudeRaw;
 
-  if (!Number.isFinite(latitudeNum) || !Number.isFinite(longitudeNum)) {
-    return res.status(400).json({ success: false, error: 'latitude and longitude must be valid numbers' });
+  if (!locationGuard.validCoords(latitudeNum, longitudeNum)) {
+    return res.status(400).json({ success: false, error: 'latitude and longitude must be valid coordinates' });
+  }
+
+  // Only a signed request may set or change offer_url.
+  let offerUrlFinal = null;
+  if (auth.signed) {
+    const candidate = body.offer_url ?? body.offerUrl ?? body.url ?? body.callbackUrl ?? body.callback_url ?? null;
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : candidate;
+    if (trimmed) {
+      const checked = locationGuard.validateOfferUrl(trimmed, { allowPrivate: locationGuard.allowPrivateOfferUrls() });
+      if (!checked.ok) return res.status(400).json({ success: false, error: checked.error });
+      offerUrlFinal = checked.url;
+    }
+  } else {
+    warnUnsignedOnce(vendorIdFinal);
   }
 
   try {
@@ -80,37 +113,8 @@ router.post('/location', async (req, res) => {
 
     const now = new Date().toISOString();
 
-    const offerUrlCandidate =
-      body.offer_url ??
-      body.offerUrl ??
-      body.url ??
-      body.callbackUrl ??
-      body.callback_url ??
-      null;
-    const offerUrlTrimmed = typeof offerUrlCandidate === 'string' ? offerUrlCandidate.trim() : offerUrlCandidate;
-    let offerUrlFinal = offerUrlTrimmed || null;
-
-    // In production, do not accept localhost URLs.
-    if (offerUrlFinal) {
-      try {
-        const u = new URL(String(offerUrlFinal));
-        const host = (u.hostname || '').toLowerCase();
-        if (
-          String(process.env.NODE_ENV || '').toLowerCase() === 'production' &&
-          (host === 'localhost' || host === '127.0.0.1' || host === '::1')
-        ) {
-          return res.status(400).json({
-            success: false,
-            error: 'offer_url must be a public URL (localhost is not reachable from production server)',
-          });
-        }
-      } catch {
-        return res.status(400).json({ success: false, error: 'offer_url must be a valid http(s) URL' });
-      }
-    }
-
     // vendor_backends.offer_url is NOT NULL in some DBs.
-    // If vendor doesn't send it (e.g., just periodic GPS pings), reuse the existing stored offer_url.
+    // If vendor doesn't send one (e.g., just periodic GPS pings), reuse the existing stored offer_url.
     if (!offerUrlFinal) {
       let existing;
       let existingErr;
@@ -140,6 +144,9 @@ router.post('/location', async (req, res) => {
     }
 
     if (!offerUrlFinal) {
+      if (!auth.signed) {
+        return res.status(401).json({ success: false, error: 'A signed request is required to register a new vendor' });
+      }
       return res.status(400).json({
         success: false,
         error:
@@ -149,7 +156,7 @@ router.post('/location', async (req, res) => {
 
     // Preferred schema:
     // vendor_backends(vendor_id text unique, latitude numeric, longitude numeric, offer_url text, updated_at)
-    let preferredRow = {
+    const preferredRow = {
       vendor_id: vendorIdFinal,
       latitude: latitudeNum,
       longitude: longitudeNum,
@@ -159,7 +166,7 @@ router.post('/location', async (req, res) => {
 
     // Back-compat schema used by existing migrations:
     // vendor_backends(vendor_ref text unique, last_latitude numeric, last_longitude numeric, offer_url text, updated_at)
-    let legacyRow = {
+    const legacyRow = {
       vendor_ref: vendorIdFinal,
       last_latitude: latitudeNum,
       last_longitude: longitudeNum,
@@ -178,7 +185,7 @@ router.post('/location', async (req, res) => {
 
     if (error) {
       console.warn('vendor location upsert error', error.message || error);
-      return res.status(400).json({ success: false, error: error.message || 'Could not upsert vendor location' });
+      return res.status(400).json({ success: false, error: 'Could not update vendor location' });
     }
 
     // Write-only presence: return minimal confirmation.
@@ -188,7 +195,6 @@ router.post('/location', async (req, res) => {
     return res.status(500).json({ success: false, error: 'Vendor location failed' });
   }
 });
-
 // POST /api/vendor/availability
 // Vendor backend reports whether the vendor wants new pickup offers.
 // Body: { vendor_id, available: boolean }. Protected by HMAC signature.

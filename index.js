@@ -22,12 +22,15 @@ const express = require('express');
 
 // CORS middleware import: browser/app ko cross-origin requests allow karne ke liye.
 const cors = require('cors');
+const { rateLimit } = require('./middleware/rateLimit');
 
 // Dispatcher service import: background tasks (jaise status expiry etc.) handle karne ke liye.
 const dispatcher = require('./services/dispatcher');
 
 // Pickups router import: /api/pickups ke endpoints yahi define hote hain.
 const pickupsRouter = require('./routes/pickups');
+// Saved addresses router import: /api/addresses (customer app).
+const addressesRouter = require('./routes/addresses');
 
 // Vendor router import: /api/vendor ke endpoints (usually protected callbacks) yahi define hote hain.
 const vendorRouter = require('./routes/vendor');
@@ -63,7 +66,25 @@ dispatcher.startDispatcherSweeper();
 
 // CORS enable karte hain.
 // Why: Aapka frontend (website/app) different origin se API call karega, warna browser block kar deta.
-app.use(cors());
+// Set CORS_ORIGINS (comma separated) to lock the API to your sites. Requests without
+// an Origin header (mobile app, server-to-server, curl) are always allowed.
+const corsOrigins = String(process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((s) => s.trim().replace(/\/$/, ''))
+  .filter(Boolean);
+if (corsOrigins.length === 0) {
+  console.warn('CORS_ORIGINS is not set: allowing all origins. Set it in production.');
+}
+app.use(
+  cors({
+    origin(origin, cb) {
+      if (!origin || corsOrigins.length === 0 || corsOrigins.includes(origin)) return cb(null, true);
+      return cb(null, false);
+    },
+  })
+);
+// Behind Render/Vercel proxies, trust the first proxy so req.ip is the real client.
+app.set('trust proxy', 1);
 
 // JSON body parser enable karte hain.
 // How: express.json() incoming request body ko parse karke req.body banata hai.
@@ -102,7 +123,12 @@ app.get('/health', (req, res) => {
 });
 // Pickups API mount karte hain.
 // How: /api/pickups se start hone wali requests pickupsRouter handle karega.
+app.post('/api/pickups', rateLimit({ windowMs: 10 * 60 * 1000, max: 30 }));
+// Photo uploads are heavy (up to 8 MB each); keep them on a tighter leash.
+app.post('/api/pickups/media', rateLimit({ windowMs: 10 * 60 * 1000, max: 40 }));
 app.use('/api/pickups', pickupsRouter);
+// Saved addresses (customer app). Per-customer data, protected by the customer's JWT + RLS.
+app.use('/api/addresses', rateLimit({ windowMs: 10 * 60 * 1000, max: 120 }), addressesRouter);
 
 // Vendor API mount karte hain.
 // How: /api/vendor se start hone wali requests vendorRouter handle karega.
@@ -114,7 +140,7 @@ app.use('/api/scrap-types', scrapTypesRouter);
 
 // Contact API mount karte hain.
 // How: /api/contact se start hone wali requests contactRouter handle karega.
-app.use('/api/contact', contactRouter);
+app.use('/api/contact', rateLimit({ windowMs: 10 * 60 * 1000, max: 10 }), contactRouter);
 
 // Public blog API mount karte hain.
 // How: /api/blog se start hone wali requests blogRouter handle karega.

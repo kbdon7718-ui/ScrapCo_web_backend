@@ -387,12 +387,28 @@ router.get('/:id', async (req, res) => {
     const id = String(req.params.id || '').trim();
     if (!id) return res.status(400).json({ success: false, error: 'id is required' });
 
-    const { data, error } = await supabase.from('pickups').select(PICKUP_SELECT).eq('id', id).maybeSingle();
+    const one = (select) => supabase.from('pickups').select(select).eq('id', id).maybeSingle();
+    let { data, error } = await one(PICKUP_SELECT);
+    // Databases without migration 009 (price columns) still work.
+    if (error && /expected_amount|agreed_amount/i.test(error.message || '')) ({ data, error } = await one(PICKUP_SELECT_BASIC));
 
     if (error) return res.status(400).json({ success: false, error: error.message });
     if (!data) return res.status(404).json({ success: false, error: 'pickup not found' });
 
-    return res.json({ success: true, pickup: await toCustomerPickup(data) });
+    // Photos and price offers, same as the list endpoint. Never blocks the response.
+    let extras = {};
+    try {
+      const service = createServiceClient();
+      const [photos, offers] = await Promise.all([
+        media.signedPhotosByPickup(service, [id], 3600),
+        board.pendingBidsByPickup(service, [id]),
+      ]);
+      extras = { photos: photos.get(String(id)), offers: offers.get(String(id)) };
+    } catch (e) {
+      console.warn('pickup extras unavailable', e?.message || e);
+    }
+
+    return res.json({ success: true, pickup: await toCustomerPickup(data, extras) });
   } catch (err) {
     console.error('Error fetching pickup:', err);
     return res.status(500).json({ success: false, error: 'Could not fetch pickup' });

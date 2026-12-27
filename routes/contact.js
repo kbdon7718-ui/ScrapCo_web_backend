@@ -15,27 +15,22 @@ router.post('/', async (req, res) => {
   if (!phone) return res.status(400).json({ success: false, error: 'phone is required' });
   if (!message) return res.status(400).json({ success: false, error: 'message is required' });
 
-  // Always respond success to keep website UX reliable.
-  // If Supabase is configured and a compatible table exists, we store the lead.
-  let stored = false;
-  try {
-    const supabase = createServiceClient();
-    const { error } = await supabase.from('contact_messages').insert([
-      {
-        name,
-        phone,
-        message,
-        source,
-      },
-    ]);
-
-    if (!error) stored = true;
-    else console.warn('Contact lead not stored:', error.message);
-  } catch (e) {
-    console.warn('Contact lead storage skipped:', e?.message || e);
+  if (name.length > 100 || phone.length > 30 || message.length > 3000) {
+    return res.status(400).json({ success: false, error: 'input too long' });
   }
 
-  return res.status(201).json({ success: true, stored });
-});
+  try {
+    const supabase = createServiceClient();
+    const { error } = await supabase.from('contact_messages').insert([{ name, phone, message, source }]);
+    if (error) {
+      console.error('Contact lead not stored:', error.message);
+      return res.status(500).json({ success: false, error: 'Could not send your message. Please call us instead.' });
+    }
+  } catch (e) {
+    console.error('Contact lead storage failed:', e?.message || e);
+    return res.status(500).json({ success: false, error: 'Could not send your message. Please call us instead.' });
+  }
 
+  return res.status(201).json({ success: true, stored: true });
+});
 module.exports = router;
