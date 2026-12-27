@@ -95,6 +95,11 @@ app.use((req, res, next) => {
 // ROUTES
 // -----------------------------
 
+// Health check: used by Render and by the keep-alive pinger. No database call,
+// so it answers instantly even right after waking up.
+app.get('/health', (req, res) => {
+  res.json({ ok: true, service: 'scrapco-web-backend', uptimeSeconds: Math.round(process.uptime()) });
+});
 // Pickups API mount karte hain.
 // How: /api/pickups se start hone wali requests pickupsRouter handle karega.
 app.use('/api/pickups', pickupsRouter);
@@ -148,4 +153,6 @@ app.use((err, req, res, next) => {
 app.listen(PORT, () => {
   // Server URL console me print karte hain.
   console.log(`ScrapCo backend listening on http://localhost:${PORT}`);
+  // Free hosting sleeps after 15 idle minutes; ping ourselves so requests never wait for a cold start.
+  require('./services/keepAlive').startKeepAlive();
 });

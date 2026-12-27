@@ -8,7 +8,7 @@
     "start": "node index.js",
     "dev": "node index.js",
     "dev:watch": "nodemon index.js",
-    "test": "node --test test/dispatcher.radius.test.js"
+    "test": "node --test test/dispatcher.radius.test.js test/keepAlive.test.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.56.0",
